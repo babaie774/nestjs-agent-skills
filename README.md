@@ -1,0 +1,155 @@
+# nestjs-agent-skills
+
+**10 skills that help coding agents (Claude Code, Codex) write production-grade NestJS code:**
+clean module boundaries, safe TypeORM migrations, JWT + OTP + RBAC, idempotent BullMQ jobs,
+authenticated WebSockets, Redis caching that invalidates correctly, one error format,
+real tests, structured logs and tracing.
+
+[![example-app](https://github.com/babaie774/nestjs-agent-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/babaie774/nestjs-agent-skills/actions/workflows/ci.yml)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+
+Coding agents write NestJS code that compiles. It often also has `synchronize: true`,
+returns entities straight from controllers, sends jobs inside transactions, forgets cache
+invalidation, and logs tokens. These skills give the agent the rules a senior NestJS
+reviewer would give, plus small scripts that check the result.
+
+## The skills
+
+| Skill | Use it when | Script |
+|---|---|---|
+| [nestjs-module-scaffolding](skills/nestjs-module-scaffolding/SKILL.md) | Adding a feature module | `new-module.mjs`, `check-boundaries.mjs` |
+| [typeorm-migrations](skills/typeorm-migrations/SKILL.md) | Changing entities or the schema | `check-migration.mjs` |
+| [nestjs-auth-jwt-otp-rbac](skills/nestjs-auth-jwt-otp-rbac/SKILL.md) | Login, tokens, roles, route protection | |
+| [bullmq-jobs](skills/bullmq-jobs/SKILL.md) | Background jobs, retries, schedules | |
+| [nestjs-websocket-gateways](skills/nestjs-websocket-gateways/SKILL.md) | Real-time features, chat, notifications | |
+| [redis-caching](skills/redis-caching/SKILL.md) | Caching, rate limits, counters | |
+| [dto-validation-errors](skills/dto-validation-errors/SKILL.md) | DTOs, validation, error responses | |
+| [nestjs-testing](skills/nestjs-testing/SKILL.md) | Unit and e2e tests with Jest | `find-untested.mjs` |
+| [logging-observability](skills/logging-observability/SKILL.md) | Logs, request ids, OpenTelemetry | `check-logging.mjs` |
+| [nestjs-review-checklist](skills/nestjs-review-checklist/SKILL.md) | Before finishing any change; monorepo conventions | `review.sh` (runs all checks) |
+
+Each skill is a folder with a `SKILL.md` (when to use it, rules, examples, anti-patterns, a
+"done" checklist) and, where useful, scripts with no dependencies other than Node.
+
+## Install (2 minutes)
+
+**Claude Code**, for one project:
+
+```bash
+git clone https://github.com/babaie774/nestjs-agent-skills.git /tmp/nestjs-agent-skills
+bash /tmp/nestjs-agent-skills/install.sh path/to/your-nest-app      # -> .claude/skills/
+```
+
+For all your projects: `bash /tmp/nestjs-agent-skills/install.sh --user` (→ `~/.claude/skills/`).
+
+**Codex**:
+
+```bash
+bash /tmp/nestjs-agent-skills/install.sh --codex path/to/your-nest-app   # -> .agents/skills/
+```
+
+Or copy only the skills you want: each folder in [`skills/`](skills) works on its own.
+
+Then just ask for a feature. The agent loads a skill when its description matches the
+task. You can also name it: *"Add a reviews module. Follow the nestjs-module-scaffolding and
+typeorm-migrations skills."*
+
+## Try the checks on your own code
+
+```bash
+cd your-nest-app
+bash .claude/skills/nestjs-review-checklist/scripts/review.sh .
+```
+
+Output on the example app (shortened):
+
+```
+== typecheck ==
+-- typecheck: ok
+== lint ==
+-- lint: ok
+== unit tests ==
+-- unit tests: ok
+== module boundaries ==
+-- module boundaries: ok
+== migrations ==
+-- migrations: ok
+== logging ==
+-- logging: ok
+All automatic checks passed. Now go through the manual checklist in SKILL.md.
+```
+
+The migration checker catches changes that break a running app or lose data:
+
+```
+ERROR src/migrations/1796600000000-Cleanup.ts:5: DROP COLUMN loses data and breaks old app versions that still read it. Use expand/contract.
+WARN src/migrations/1796600000000-Cleanup.ts:6: CREATE INDEX on an existing table blocks writes. Use CREATE INDEX CONCURRENTLY with transaction = false.
+
+Checked 1 file(s): 1 error(s), 1 warning(s).
+```
+
+## Example app
+
+[`/example`](example) is a small shop API that follows every skill. It is the test bed for
+the scripts and the starting point for the benchmark.
+
+- Email OTP login → JWT, global auth guard, `@Public()`, `@Roles()`
+- Products with Redis cache-aside and versioned list invalidation
+- Orders: one transaction, row locks in a fixed order, `Idempotency-Key`, job enqueued after commit
+- BullMQ worker that is safe to run twice, WebSocket notifications per user room
+- One error format, validated env, pino logs with redaction, OpenTelemetry
+- **28 unit tests and 15 e2e tests** on real PostgreSQL and Redis, running the real migrations
+
+```bash
+cd example
+docker compose up -d && npm ci
+npm run typecheck && npm run lint && npm test && npm run test:e2e
+```
+
+## Benchmark
+
+10 fixed feature tasks (search, cancel order, reviews, low-stock alerts over WebSocket,
+coupons with a concurrency limit, and more). Each task runs **with and without** the skills,
+from the same starting code and the same prompt. Hidden e2e tests the agent never sees are
+added afterwards and run against real PostgreSQL and Redis. Details: [benchmark/README.md](benchmark/README.md).
+
+| Metric | Without skills | With skills |
+|---|---|---|
+| Hidden acceptance tests passed | pending | pending |
+| Tasks with all hidden tests passing | pending | pending |
+| Typecheck passes | pending | pending |
+| Lint errors (avg per task) | pending | pending |
+| Review issues (avg per task) | pending | pending |
+| Migrations in sync with entities | pending | pending |
+| Agent time / cost (avg per task) | pending | pending |
+
+**Results are pending.** This table will only show numbers from real runs of
+`benchmark/run.sh`, with the raw JSON for every run committed next to them.
+
+## Contributing
+
+Issues and pull requests are welcome, especially:
+
+- A rule that an agent keeps breaking and a skill does not cover yet
+- New benchmark tasks with hidden tests
+- Prisma or Drizzle versions of the database skill
+
+Please keep skills short and practical: rules, a small example, anti-patterns, a checklist.
+
+## Hire me
+
+I'm **Alireza Babaei**, an AI-native full-stack engineer and engineering lead with 8+ years
+of experience (TypeScript, NestJS, Next.js, PostgreSQL, Redis). I lead the architecture of a
+B2B marketplace with real-time chat, background queues and Redis caching, and I use coding
+agents for planning, implementation, tests and review, while I own the architecture and
+review every change. These skills come from that work.
+
+I'm open to remote full-time roles, contracts and freelance projects: NestJS backends,
+real-time systems, and AI agent infrastructure.
+
+- LinkedIn: [linkedin.com/in/ali-reza-babaei](https://www.linkedin.com/in/ali-reza-babaei)
+- GitHub: [@babaie774](https://github.com/babaie774)
+
+## License
+
+[MIT](LICENSE)
