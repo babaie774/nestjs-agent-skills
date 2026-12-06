@@ -1,0 +1,216 @@
+diff --git a/src/modules/products/products.controller.ts b/src/modules/products/products.controller.ts
+index b529db0..eb63bad 100644
+--- a/src/modules/products/products.controller.ts
++++ b/src/modules/products/products.controller.ts
+@@ -1,4 +1,4 @@
+-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
++import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+ import { PaginationQueryDto, type Paginated } from '../../common/pagination/pagination.dto';
+ import { Public, Roles } from '../auth/decorators';
+ import { Role } from '../users/user.entity';
+@@ -32,4 +32,11 @@ export class ProductsController {
+   update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateProductDto): Promise<ProductResponseDto> {
+     return this.products.update(id, dto);
+   }
++
++  @Roles(Role.Admin)
++  @Delete(':id')
++  @HttpCode(HttpStatus.NO_CONTENT)
++  remove(@Param('id', ParseUUIDPipe) id: string): Promise<void> {
++    return this.products.remove(id);
++  }
+ }
+diff --git a/src/modules/products/products.service.spec.ts b/src/modules/products/products.service.spec.ts
+index e7990c8..0d85a08 100644
+--- a/src/modules/products/products.service.spec.ts
++++ b/src/modules/products/products.service.spec.ts
+@@ -77,4 +77,64 @@ describe('ProductsService', () => {
+ 
+     expect(result).not.toHaveProperty('version');
+   });
++
++  describe('remove', () => {
++    it('marks the product inactive instead of deleting the row', async () => {
++      const p = product();
++      repo.findOneBy.mockResolvedValue(p);
++      repo.save.mockImplementation((entity) => Promise.resolve(entity as Product));
++
++      await service.remove(p.id);
++
++      expect(repo.save).toHaveBeenCalledWith(expect.objectContaining({ id: p.id, isActive: false }));
++    });
++
++    it('evicts the cached item so get returns 404 right away', async () => {
++      const p = product();
++      repo.findOneBy.mockResolvedValue(p);
++      repo.save.mockImplementation((entity) => Promise.resolve(entity as Product));
++      await service.get(p.id);
++
++      await service.remove(p.id);
++      repo.findOneBy.mockResolvedValue(null);
++
++      await expect(service.get(p.id)).rejects.toBeInstanceOf(NotFoundError);
++    });
++
++    it('invalidates cached list pages', async () => {
++      const p = product();
++      repo.findAndCount.mockResolvedValue([[p], 1]);
++      repo.findOneBy.mockResolvedValue(p);
++      repo.save.mockImplementation((entity) => Promise.resolve(entity as Product));
++      const query = new PaginationQueryDto();
++
++      await service.list(query);
++      await service.remove(p.id);
++      await service.list(query);
++
++      expect(repo.findAndCount).toHaveBeenCalledTimes(2);
++    });
++
++    it('does not write again for an already deleted product', async () => {
++      repo.findOneBy.mockResolvedValue(product({ isActive: false }));
++
++      await service.remove(product().id);
++
++      expect(repo.save).not.toHaveBeenCalled();
++    });
++
++    it('throws NotFoundError for a missing product', async () => {
++      repo.findOneBy.mockResolvedValue(null);
++
++      await expect(service.remove('3c7a3b0e-0000-4000-8000-000000000000')).rejects.toBeInstanceOf(NotFoundError);
++    });
++  });
++
++  it('only loads active products by id', async () => {
++    repo.findOneBy.mockResolvedValue(product());
++
++    await service.get(product().id);
++
++    expect(repo.findOneBy).toHaveBeenCalledWith({ id: product().id, isActive: true });
++  });
+ });
+diff --git a/src/modules/products/products.service.ts b/src/modules/products/products.service.ts
+index d85fd72..bf65308 100644
+--- a/src/modules/products/products.service.ts
++++ b/src/modules/products/products.service.ts
+@@ -35,7 +35,8 @@ export class ProductsService {
+ 
+   async get(id: string): Promise<ProductResponseDto> {
+     return this.cache.getOrSet(this.itemKey(id), ITEM_TTL_SECONDS, async () => {
+-      const product = await this.products.findOneBy({ id });
++      // Soft-deleted (inactive) products are hidden from the public API.
++      const product = await this.products.findOneBy({ id, isActive: true });
+       if (!product) throw new NotFoundError('Product', id);
+       return ProductResponseDto.from(product);
+     });
+@@ -67,6 +68,22 @@ export class ProductsService {
+     }
+   }
+ 
++  /**
++   * Soft delete: the row stays because order items still reference it.
++   * Deleting an already-deleted product is a no-op, so retries are safe.
++   */
++  async remove(id: string): Promise<void> {
++    const product = await this.products.findOneBy({ id });
++    if (!product) throw new NotFoundError('Product', id);
++    if (product.isActive) {
++      product.isActive = false;
++      await this.products.save(product);
++    }
++    // Write first, then invalidate. Both the item and every list page.
++    await this.cache.del(this.itemKey(id));
++    await this.cache.bumpNamespace(NAMESPACE);
++  }
++
+   /** Call after anything else changes product rows (for example, stock after an order). */
+   async invalidate(ids: string[]): Promise<void> {
+     await this.cache.del(...ids.map((id) => this.itemKey(id)));
+diff --git a/test/app.e2e-spec.ts b/test/app.e2e-spec.ts
+index 7fbd672..332282a 100644
+--- a/test/app.e2e-spec.ts
++++ b/test/app.e2e-spec.ts
+@@ -88,6 +88,53 @@ describe('Shop API (e2e)', () => {
+       expect((res.body.items as ProductBody[]).map((p) => p.id)).toContain(created.id);
+     });
+ 
++    describe('DELETE /products/:id', () => {
++      it('soft-deletes: hides the product from item and cached list right away', async () => {
++        const product = await createProduct('DEL-1');
++        // Warm both caches first.
++        await ctx.http().get(`/products/${product.id}`).expect(200);
++        const before = await ctx.http().get('/products?limit=100').expect(200);
++        expect((before.body.items as ProductBody[]).map((p) => p.id)).toContain(product.id);
++
++        await ctx.http().delete(`/products/${product.id}`).set('Authorization', `Bearer ${adminToken}`).expect(204);
++
++        const res = await ctx.http().get(`/products/${product.id}`).expect(404);
++        expect(res.body.code).toBe('NOT_FOUND');
++        const after = await ctx.http().get('/products?limit=100').expect(200);
++        expect((after.body.items as ProductBody[]).map((p) => p.id)).not.toContain(product.id);
++        const rows: Array<{ is_active: boolean }> = await ctx.dataSource.query('SELECT is_active FROM products WHERE id = $1', [product.id]);
++        expect(rows).toEqual([{ is_active: false }]);
++      });
++
++      it('returns 403 for customers', async () => {
++        const product = await createProduct('DEL-2');
++        const res = await ctx.http().delete(`/products/${product.id}`).set('Authorization', `Bearer ${customerToken}`).expect(403);
++        expect(res.body.code).toBe('FORBIDDEN');
++        await ctx.http().get(`/products/${product.id}`).expect(200);
++      });
++
++      it('returns 401 without a token', async () => {
++        const product = await createProduct('DEL-3');
++        await ctx.http().delete(`/products/${product.id}`).expect(401);
++      });
++
++      it('returns 404 for an unknown product and 400 for a bad id', async () => {
++        const res = await ctx
++          .http()
++          .delete('/products/3c7a3b0e-0000-4000-8000-000000000000')
++          .set('Authorization', `Bearer ${adminToken}`)
++          .expect(404);
++        expect(res.body.code).toBe('NOT_FOUND');
++        await ctx.http().delete('/products/not-a-uuid').set('Authorization', `Bearer ${adminToken}`).expect(400);
++      });
++
++      it('is safe to repeat', async () => {
++        const product = await createProduct('DEL-4');
++        await ctx.http().delete(`/products/${product.id}`).set('Authorization', `Bearer ${adminToken}`).expect(204);
++        await ctx.http().delete(`/products/${product.id}`).set('Authorization', `Bearer ${adminToken}`).expect(204);
++      });
++    });
++
+     it('validates pagination', async () => {
+       await ctx.http().get('/products?limit=1000').expect(400);
+     });
+@@ -125,6 +172,29 @@ describe('Shop API (e2e)', () => {
+       expect(res.body.code).toBe('BUSINESS_RULE_VIOLATION');
+     });
+ 
++    it('returns 404 for an order with a deleted product and keeps old orders', async () => {
++      const product = await createProduct('GONE-1');
++      const old = await ctx
++        .http()
++        .post('/orders')
++        .set('Authorization', `Bearer ${customerToken}`)
++        .set('Idempotency-Key', 'order-key-0005')
++        .send({ items: [{ productId: product.id, quantity: 1 }] })
++        .expect(201);
++      await ctx.http().delete(`/products/${product.id}`).set('Authorization', `Bearer ${adminToken}`).expect(204);
++
++      const res = await ctx
++        .http()
++        .post('/orders')
++        .set('Authorization', `Bearer ${customerToken}`)
++        .set('Idempotency-Key', 'order-key-0006')
++        .send({ items: [{ productId: product.id, quantity: 1 }] })
++        .expect(404);
++
++      expect(res.body.code).toBe('NOT_FOUND');
++      await ctx.http().get(`/orders/${old.body.id}`).set('Authorization', `Bearer ${customerToken}`).expect(200);
++    });
++
+     it('requires an Idempotency-Key header', async () => {
+       await ctx
+         .http()

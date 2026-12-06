@@ -1,0 +1,300 @@
+diff --git a/src/modules/orders/orders.controller.ts b/src/modules/orders/orders.controller.ts
+index 4bf32cb..6d1d32f 100644
+--- a/src/modules/orders/orders.controller.ts
++++ b/src/modules/orders/orders.controller.ts
+@@ -1,4 +1,4 @@
+-import { BadRequestException, Body, Controller, Get, Headers, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
++import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+ import { PaginationQueryDto, type Paginated } from '../../common/pagination/pagination.dto';
+ import type { AuthUser } from '../auth/auth.types';
+ import { CurrentUser } from '../auth/decorators';
+@@ -32,4 +32,10 @@ export class OrdersController {
+   get(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string): Promise<OrderResponseDto> {
+     return this.orders.getForUser(user.id, id);
+   }
++
++  @Post(':id/cancel')
++  @HttpCode(HttpStatus.OK)
++  cancel(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string): Promise<OrderResponseDto> {
++    return this.orders.cancelForUser(user.id, id);
++  }
+ }
+diff --git a/src/modules/orders/orders.service.spec.ts b/src/modules/orders/orders.service.spec.ts
+new file mode 100644
+index 0000000..0f4c490
+--- /dev/null
++++ b/src/modules/orders/orders.service.spec.ts
+@@ -0,0 +1,115 @@
++import type { Queue } from 'bullmq';
++import type { DataSource, EntityManager } from 'typeorm';
++import type { Repository } from 'typeorm';
++import { BusinessRuleError, NotFoundError } from '../../common/errors/domain.error';
++import { Product } from '../products/product.entity';
++import type { ProductsService } from '../products/products.service';
++import { Order, OrderItem, OrderStatus } from './order.entity';
++import type { ConfirmOrderJobData } from './orders.queue';
++import { OrdersService } from './orders.service';
++
++const USER_ID = 'user-1';
++const ORDER_ID = 'order-1';
++
++function order(status: OrderStatus): Order {
++  return {
++    id: ORDER_ID,
++    userId: USER_ID,
++    status,
++    totalCents: 3500,
++    idempotencyKey: 'order-key-0001',
++    items: [],
++    createdAt: new Date('2026-01-01T00:00:00Z'),
++    updatedAt: new Date('2026-01-01T00:00:00Z'),
++  };
++}
++
++function item(productId: string, quantity: number): OrderItem {
++  return { id: `item-${productId}`, orderId: ORDER_ID, productId, quantity, unitPriceCents: 500 };
++}
++
++function product(id: string, stock: number): Product {
++  return { id, stock } as Product;
++}
++
++describe('OrdersService.cancelForUser', () => {
++  let orderRepo: { findOne: jest.Mock; update: jest.Mock };
++  let itemRepo: { find: jest.Mock };
++  let productRepo: { find: jest.Mock };
++  let manager: { getRepository: jest.Mock; save: jest.Mock };
++  let products: jest.Mocked<Pick<ProductsService, 'invalidate'>>;
++  let service: OrdersService;
++
++  beforeEach(() => {
++    orderRepo = { findOne: jest.fn(), update: jest.fn().mockResolvedValue({ affected: 1 }) };
++    itemRepo = { find: jest.fn().mockResolvedValue([]) };
++    productRepo = { find: jest.fn().mockResolvedValue([]) };
++    manager = {
++      getRepository: jest.fn((entity: unknown) => {
++        if (entity === Order) return orderRepo;
++        if (entity === OrderItem) return itemRepo;
++        if (entity === Product) return productRepo;
++        throw new Error('unexpected repository');
++      }),
++      save: jest.fn((entities: unknown) => Promise.resolve(entities)),
++    };
++    const dataSource = {
++      transaction: jest.fn((work: (m: EntityManager) => Promise<unknown>) => work(manager as unknown as EntityManager)),
++    };
++    products = { invalidate: jest.fn().mockResolvedValue(undefined) };
++    service = new OrdersService(
++      dataSource as unknown as DataSource,
++      {} as Repository<Order>,
++      {} as Queue<ConfirmOrderJobData>,
++      products as unknown as ProductsService,
++    );
++  });
++
++  it.each([OrderStatus.Pending, OrderStatus.Confirmed])('cancels a %s order and returns it as cancelled', async (status) => {
++    orderRepo.findOne.mockResolvedValue(order(status));
++    itemRepo.find.mockResolvedValue([item('p-1', 2)]);
++    productRepo.find.mockResolvedValue([product('p-1', 3)]);
++
++    const result = await service.cancelForUser(USER_ID, ORDER_ID);
++
++    expect(result.status).toBe(OrderStatus.Cancelled);
++    expect(result.items).toEqual([{ productId: 'p-1', quantity: 2, unitPriceCents: 500 }]);
++    expect(orderRepo.update).toHaveBeenCalledWith({ id: ORDER_ID }, { status: OrderStatus.Cancelled });
++  });
++
++  it('puts the ordered quantities back into stock', async () => {
++    orderRepo.findOne.mockResolvedValue(order(OrderStatus.Pending));
++    itemRepo.find.mockResolvedValue([item('p-1', 2), item('p-2', 1)]);
++    productRepo.find.mockResolvedValue([product('p-1', 3), product('p-2', 0)]);
++
++    await service.cancelForUser(USER_ID, ORDER_ID);
++
++    expect(manager.save).toHaveBeenCalledWith([product('p-1', 5), product('p-2', 1)]);
++    expect(products.invalidate).toHaveBeenCalledWith(['p-1', 'p-2']);
++  });
++
++  it('looks the order up by id and owner, with a row lock', async () => {
++    orderRepo.findOne.mockResolvedValue(order(OrderStatus.Pending));
++
++    await service.cancelForUser(USER_ID, ORDER_ID);
++
++    expect(orderRepo.findOne).toHaveBeenCalledWith({ where: { id: ORDER_ID, userId: USER_ID }, lock: { mode: 'pessimistic_write' } });
++  });
++
++  it('throws NotFoundError when the order does not exist or belongs to someone else', async () => {
++    orderRepo.findOne.mockResolvedValue(null);
++
++    await expect(service.cancelForUser(USER_ID, ORDER_ID)).rejects.toBeInstanceOf(NotFoundError);
++    expect(manager.save).not.toHaveBeenCalled();
++    expect(products.invalidate).not.toHaveBeenCalled();
++  });
++
++  it('throws BusinessRuleError for an order that is already cancelled', async () => {
++    orderRepo.findOne.mockResolvedValue(order(OrderStatus.Cancelled));
++
++    await expect(service.cancelForUser(USER_ID, ORDER_ID)).rejects.toBeInstanceOf(BusinessRuleError);
++    expect(manager.save).not.toHaveBeenCalled();
++    expect(orderRepo.update).not.toHaveBeenCalled();
++    expect(products.invalidate).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/orders/orders.service.ts b/src/modules/orders/orders.service.ts
+index fb84d5d..27001d8 100644
+--- a/src/modules/orders/orders.service.ts
++++ b/src/modules/orders/orders.service.ts
+@@ -12,6 +12,8 @@ import { CreateOrderDto, OrderResponseDto } from './dto/order.dto';
+ import { Order, OrderItem, OrderStatus } from './order.entity';
+ import { type ConfirmOrderJobData, OrderJob, ORDERS_QUEUE } from './orders.queue';
+ 
++const CANCELLABLE: ReadonlySet<OrderStatus> = new Set([OrderStatus.Pending, OrderStatus.Confirmed]);
++
+ @Injectable()
+ export class OrdersService {
+   private readonly logger = new Logger(OrdersService.name);
+@@ -98,6 +100,58 @@ export class OrdersService {
+     return OrderResponseDto.from(order);
+   }
+ 
++  /**
++   * Cancels a pending or confirmed order and puts its quantities back into stock,
++   * in one transaction. Lock order: the order row first, then products by id (same
++   * product order as create), so concurrent cancels and creates cannot deadlock.
++   */
++  async cancelForUser(userId: string, orderId: string): Promise<OrderResponseDto> {
++    const order = await this.dataSource.transaction(async (manager) => {
++      // Lock without relations: FOR UPDATE cannot be used on the nullable side of an outer join.
++      const locked = await manager.getRepository(Order).findOne({
++        where: { id: orderId, userId },
++        lock: { mode: 'pessimistic_write' },
++      });
++      // Same error for "not found" and "not yours", so ids cannot be probed.
++      if (!locked) throw new NotFoundError('Order', orderId);
++      if (!CANCELLABLE.has(locked.status)) {
++        throw new BusinessRuleError(`Order ${orderId} cannot be cancelled in status ${locked.status}`, {
++          orderId,
++          status: locked.status,
++        });
++      }
++
++      locked.items = await manager.getRepository(OrderItem).find({ where: { orderId }, order: { productId: 'ASC', id: 'ASC' } });
++      const quantities = new Map<string, number>();
++      for (const item of locked.items) {
++        quantities.set(item.productId, (quantities.get(item.productId) ?? 0) + item.quantity);
++      }
++
++      const productIds = [...quantities.keys()].sort();
++      if (productIds.length > 0) {
++        // No isActive filter: stock goes back even if the product was deactivated since.
++        const products = await manager.getRepository(Product).find({
++          where: { id: In(productIds) },
++          order: { id: 'ASC' },
++          lock: { mode: 'pessimistic_write' },
++        });
++        for (const product of products) {
++          product.stock += quantities.get(product.id) ?? 0;
++        }
++        await manager.save(products);
++      }
++
++      locked.status = OrderStatus.Cancelled;
++      await manager.getRepository(Order).update({ id: orderId }, { status: OrderStatus.Cancelled });
++      return { order: locked, productIds };
++    });
++
++    // Side effects only after commit.
++    await this.products.invalidate(order.productIds);
++    this.logger.log({ orderId, userId }, 'Order cancelled');
++    return OrderResponseDto.from(order.order);
++  }
++
+   private findByIdempotencyKey(userId: string, idempotencyKey: string): Promise<Order | null> {
+     return this.orders.findOne({ where: { userId, idempotencyKey }, relations: { items: true } });
+   }
+diff --git a/test/app.e2e-spec.ts b/test/app.e2e-spec.ts
+index 7fbd672..3baca90 100644
+--- a/test/app.e2e-spec.ts
++++ b/test/app.e2e-spec.ts
+@@ -168,4 +168,81 @@ describe('Shop API (e2e)', () => {
+       expect(status).toBe('confirmed');
+     });
+   });
++  describe('cancel order', () => {
++    const placeOrder = async (token: string, key: string, productId: string, quantity: number) => {
++      const res = await ctx
++        .http()
++        .post('/orders')
++        .set('Authorization', `Bearer ${token}`)
++        .set('Idempotency-Key', key)
++        .send({ items: [{ productId, quantity }] })
++        .expect(201);
++      return res.body as { id: string; status: string };
++    };
++    const cancel = (token: string, id: string) => ctx.http().post(`/orders/${id}/cancel`).set('Authorization', `Bearer ${token}`);
++
++    it('cancels the order and puts the stock back', async () => {
++      const product = await createProduct('CUP-1', 5, 700);
++      const order = await placeOrder(customerToken, 'cancel-key-0001', product.id, 3);
++      expect((await ctx.http().get(`/products/${product.id}`).expect(200)).body.stock).toBe(2);
++
++      const res = await cancel(customerToken, order.id).expect(200);
++
++      const fetched = await ctx.http().get(`/orders/${order.id}`).set('Authorization', `Bearer ${customerToken}`).expect(200);
++      expect(res.body).toEqual({ ...fetched.body, status: 'cancelled' });
++      expect(fetched.body.status).toBe('cancelled');
++      const after = await ctx.http().get(`/products/${product.id}`).expect(200);
++      expect(after.body.stock).toBe(5);
++    });
++
++    it('cancels a confirmed order', async () => {
++      const product = await createProduct('CUP-2', 4);
++      const order = await placeOrder(customerToken, 'cancel-key-0002', product.id, 1);
++      await ctx.dataSource.query(`UPDATE orders SET status = 'confirmed' WHERE id = $1`, [order.id]);
++
++      const res = await cancel(customerToken, order.id).expect(200);
++
++      expect(res.body.status).toBe('cancelled');
++      expect((await ctx.http().get(`/products/${product.id}`).expect(200)).body.stock).toBe(4);
++    });
++
++    it('returns 422 for an order that is already cancelled and does not add stock twice', async () => {
++      const product = await createProduct('CUP-3', 5);
++      const order = await placeOrder(customerToken, 'cancel-key-0003', product.id, 2);
++      await cancel(customerToken, order.id).expect(200);
++
++      const res = await cancel(customerToken, order.id).expect(422);
++
++      expect(res.body).toMatchObject({ statusCode: 422, code: 'BUSINESS_RULE_VIOLATION' });
++      expect((await ctx.http().get(`/products/${product.id}`).expect(200)).body.stock).toBe(5);
++    });
++
++    it("returns 404 for another user's order and leaves it alone", async () => {
++      const product = await createProduct('CUP-4', 5);
++      const order = await placeOrder(customerToken, 'cancel-key-0004', product.id, 2);
++      const otherToken = await ctx.login('sam@example.com');
++
++      const res = await cancel(otherToken, order.id).expect(404);
++
++      expect(res.body.code).toBe('NOT_FOUND');
++      const own = await ctx.http().get(`/orders/${order.id}`).set('Authorization', `Bearer ${customerToken}`).expect(200);
++      expect(own.body.status).not.toBe('cancelled');
++      expect((await ctx.http().get(`/products/${product.id}`).expect(200)).body.stock).toBe(3);
++    });
++
++    it('returns 404 for an unknown order', async () => {
++      const res = await cancel(customerToken, '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11').expect(404);
++      expect(res.body.code).toBe('NOT_FOUND');
++    });
++
++    it('validates the order id', async () => {
++      const res = await cancel(customerToken, 'not-a-uuid').expect(400);
++      expect(res.body.statusCode).toBe(400);
++    });
++
++    it('requires a token', async () => {
++      const res = await ctx.http().post('/orders/7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11/cancel').expect(401);
++      expect(res.body.code).toBe('UNAUTHORIZED');
++    });
++  });
+ });

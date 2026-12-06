@@ -109,22 +109,38 @@ npm run typecheck && npm run lint && npm test && npm run test:e2e
 ## Benchmark
 
 10 fixed feature tasks (search, cancel order, reviews, low-stock alerts over WebSocket,
-coupons with a concurrency limit, and more). Each task runs **with and without** the skills,
-from the same starting code and the same prompt. Hidden e2e tests the agent never sees are
-added afterwards and run against real PostgreSQL and Redis. Details: [benchmark/README.md](benchmark/README.md).
+coupons with a concurrency limit, and more). Each task ran **with and without** the skills,
+from the same starting code and the same prompt. Hidden e2e tests the agent never saw were
+added afterwards and run against real PostgreSQL and Redis. Everything below is measured by
+scripts. Details and method: [benchmark/README.md](benchmark/README.md).
+
+**Run of December 2026:** Claude Code agents, same model and settings in both modes, 1 run per task and mode (20 runs).
 
 | Metric | Without skills | With skills |
 |---|---|---|
-| Hidden acceptance tests passed | pending | pending |
-| Tasks with all hidden tests passing | pending | pending |
-| Typecheck passes | pending | pending |
-| Lint errors (avg per task) | pending | pending |
-| Review issues (avg per task) | pending | pending |
-| Migrations in sync with entities | pending | pending |
-| Agent time / cost (avg per task) | pending | pending |
+| Hidden acceptance tests passed | 100% (38/38) | 100% (38/38) |
+| Typecheck passes / lint errors | 100% / 0 | 100% / 0 |
+| Migrations in sync with entities | 100% | 100% |
+| Unsafe-migration warnings (total) | **3** | **0** |
+| Unit tests added (total) | 93 | **111** (+19%) |
+| E2E tests added (total) | 104 | **112** (+8%) |
+| Agent time (avg per task) | **1.6 min** | 3.3 min |
+| Agent tokens (avg per task) | **70k** | 84k |
 
-**Results are pending.** This table will only show numbers from real runs of
-`benchmark/run.sh`, with the raw JSON for every run committed next to them.
+**What this shows, honestly:**
+
+- **Correctness did not change.** On a clean codebase with good examples, the agent passed
+  every hidden test with or without the skills. The tasks were not hard enough to separate
+  the two modes.
+- **Migrations were safer with skills.** Without skills, 2 of 10 runs shipped migrations that
+  lock a busy table (`CREATE INDEX` without `CONCURRENTLY`, a foreign key added to `orders`
+  without `NOT VALID`). With skills: none.
+- **More tests with skills**, mostly unit tests for services, guards and processors.
+- **The cost:** about 2x the time and 20% more tokens, because the agent reads the skills and
+  runs the review script.
+
+One run per task is a small sample. Raw scores, prompts and every diff are in
+[benchmark/results/20261206-subagents](benchmark/results/20261206-subagents).
 
 ## Contributing
 

@@ -1,0 +1,329 @@
+diff --git a/src/migrations/1796584205547-AddUserPhone.ts b/src/migrations/1796584205547-AddUserPhone.ts
+new file mode 100644
+index 0000000..e8327d6
+--- /dev/null
++++ b/src/migrations/1796584205547-AddUserPhone.ts
+@@ -0,0 +1,23 @@
++import type { MigrationInterface, QueryRunner } from 'typeorm';
++
++/**
++ * Adds users.phone.
++ *
++ * Safe on a table that already has rows: the column is nullable with no default,
++ * so PostgreSQL only changes the catalog (no table rewrite, no backfill) and
++ * existing users get NULL. lock_timeout stops the brief ACCESS EXCLUSIVE lock
++ * from queueing behind long transactions and blocking traffic.
++ */
++export class AddUserPhone1796584205547 implements MigrationInterface {
++  name = 'AddUserPhone1796584205547';
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`SET LOCAL lock_timeout = '5s'`);
++    await queryRunner.query(`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "phone" character varying(16)`);
++  }
++
++  public async down(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`SET LOCAL lock_timeout = '5s'`);
++    await queryRunner.query(`ALTER TABLE "users" DROP COLUMN IF EXISTS "phone"`);
++  }
++}
+diff --git a/src/modules/users/dto/me.dto.spec.ts b/src/modules/users/dto/me.dto.spec.ts
+new file mode 100644
+index 0000000..f1c0240
+--- /dev/null
++++ b/src/modules/users/dto/me.dto.spec.ts
+@@ -0,0 +1,44 @@
++import { plainToInstance } from 'class-transformer';
++import { validate } from 'class-validator';
++import { UpdateMeDto } from './me.dto';
++
++async function errorsFor(body: Record<string, unknown>): Promise<string[]> {
++  const errors = await validate(plainToInstance(UpdateMeDto, body), { whitelist: true, forbidNonWhitelisted: true });
++  return errors.flatMap((e) => Object.values(e.constraints ?? {}));
++}
++
++describe('UpdateMeDto', () => {
++  it.each(['+15551234567', '+12345678', '+123456789012345', '+447911123456'])('accepts %s', async (phone) => {
++    expect(await errorsFor({ phone })).toEqual([]);
++  });
++
++  it.each([
++    '15551234567', // no plus
++    '+1234567', // 7 digits
++    '+1234567890123456', // 16 digits
++    '+05551234567', // leading zero
++    '+1 555 123 4567', // spaces
++    '+1555123456a',
++    ' +15551234567',
++    '',
++  ])('rejects %p', async (phone) => {
++    expect(await errorsFor({ phone })).not.toEqual([]);
++  });
++
++  it('rejects non-string values', async () => {
++    expect(await errorsFor({ phone: 15551234567 })).not.toEqual([]);
++  });
++
++  it('accepts null to clear the phone', async () => {
++    expect(await errorsFor({ phone: null })).toEqual([]);
++  });
++
++  it('requires phone', async () => {
++    expect(await errorsFor({})).toContain('phone is required');
++  });
++
++  it('rejects unknown fields', async () => {
++    const errors = await errorsFor({ phone: '+15551234567', role: 'admin' });
++    expect(errors.join()).toContain('role should not exist');
++  });
++});
+diff --git a/src/modules/users/dto/me.dto.ts b/src/modules/users/dto/me.dto.ts
+new file mode 100644
+index 0000000..f7fe4c6
+--- /dev/null
++++ b/src/modules/users/dto/me.dto.ts
+@@ -0,0 +1,25 @@
++import { IsDefined, IsString, Matches, ValidateIf } from 'class-validator';
++import type { Role, User } from '../user.entity';
++
++/** E.164: a plus sign, then 8-15 digits, the first of which is not 0. */
++export const E164_PHONE = /^\+[1-9]\d{7,14}$/;
++
++export class UpdateMeDto {
++  /** Send a phone number in E.164 format, or null to remove it. */
++  @IsDefined({ message: 'phone is required' })
++  @ValidateIf((_, value) => value !== null)
++  @IsString()
++  @Matches(E164_PHONE, { message: 'phone must be in E.164 format, for example +15551234567' })
++  phone: string | null;
++}
++
++export class MeResponseDto {
++  id: string;
++  email: string;
++  role: Role;
++  phone: string | null;
++
++  static from(u: User): MeResponseDto {
++    return { id: u.id, email: u.email, role: u.role, phone: u.phone ?? null };
++  }
++}
+diff --git a/src/modules/users/me.controller.ts b/src/modules/users/me.controller.ts
+new file mode 100644
+index 0000000..22b0a8c
+--- /dev/null
++++ b/src/modules/users/me.controller.ts
+@@ -0,0 +1,21 @@
++import { Body, Controller, Get, Patch } from '@nestjs/common';
++import type { AuthUser } from '../auth/auth.types';
++import { CurrentUser } from '../auth/decorators';
++import { MeResponseDto, UpdateMeDto } from './dto/me.dto';
++import { UsersService } from './users.service';
++
++/** The logged-in user's own profile. */
++@Controller('me')
++export class MeController {
++  constructor(private readonly users: UsersService) {}
++
++  @Get()
++  async get(@CurrentUser() user: AuthUser): Promise<MeResponseDto> {
++    return MeResponseDto.from(await this.users.findById(user.id));
++  }
++
++  @Patch()
++  async update(@CurrentUser() user: AuthUser, @Body() dto: UpdateMeDto): Promise<MeResponseDto> {
++    return MeResponseDto.from(await this.users.updatePhone(user.id, dto.phone));
++  }
++}
+diff --git a/src/modules/users/user.entity.ts b/src/modules/users/user.entity.ts
+index edab527..f37e4d9 100644
+--- a/src/modules/users/user.entity.ts
++++ b/src/modules/users/user.entity.ts
+@@ -17,6 +17,10 @@ export class User {
+   @Column({ type: 'enum', enum: Role, enumName: 'user_role', default: Role.Customer })
+   role: Role;
+ 
++  /** E.164 phone number, or null when the user has not set one. */
++  @Column({ type: 'varchar', length: 16, nullable: true })
++  phone: string | null;
++
+   @CreateDateColumn({ type: 'timestamptz' })
+   createdAt: Date;
+ 
+diff --git a/src/modules/users/users.module.ts b/src/modules/users/users.module.ts
+index 3ffa0fb..7a08cf2 100644
+--- a/src/modules/users/users.module.ts
++++ b/src/modules/users/users.module.ts
+@@ -1,10 +1,12 @@
+ import { Module } from '@nestjs/common';
+ import { TypeOrmModule } from '@nestjs/typeorm';
++import { MeController } from './me.controller';
+ import { User } from './user.entity';
+ import { UsersService } from './users.service';
+ 
+ @Module({
+   imports: [TypeOrmModule.forFeature([User])],
++  controllers: [MeController],
+   providers: [UsersService],
+   exports: [UsersService],
+ })
+diff --git a/src/modules/users/users.service.spec.ts b/src/modules/users/users.service.spec.ts
+new file mode 100644
+index 0000000..57ddc38
+--- /dev/null
++++ b/src/modules/users/users.service.spec.ts
+@@ -0,0 +1,50 @@
++import type { Repository } from 'typeorm';
++import { NotFoundError } from '../../common/errors/domain.error';
++import { Role, type User } from './user.entity';
++import { UsersService } from './users.service';
++
++function user(overrides: Partial<User> = {}): User {
++  return {
++    id: '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11',
++    email: 'jane@example.com',
++    role: Role.Customer,
++    phone: null,
++    createdAt: new Date('2026-01-01T00:00:00Z'),
++    updatedAt: new Date('2026-01-01T00:00:00Z'),
++    ...overrides,
++  };
++}
++
++describe('UsersService.updatePhone', () => {
++  let repo: jest.Mocked<Pick<Repository<User>, 'findOneBy' | 'save'>>;
++  let service: UsersService;
++
++  beforeEach(() => {
++    repo = { findOneBy: jest.fn(), save: jest.fn((u) => Promise.resolve(u as User)) } as never;
++    service = new UsersService(repo as unknown as Repository<User>);
++  });
++
++  it('sets the phone and saves', async () => {
++    repo.findOneBy.mockResolvedValue(user());
++
++    const saved = await service.updatePhone(user().id, '+15551234567');
++
++    expect(saved.phone).toBe('+15551234567');
++    expect(repo.save).toHaveBeenCalledWith(expect.objectContaining({ phone: '+15551234567', role: Role.Customer }));
++  });
++
++  it('clears the phone with null', async () => {
++    repo.findOneBy.mockResolvedValue(user({ phone: '+15551234567' }));
++
++    const saved = await service.updatePhone(user().id, null);
++
++    expect(saved.phone).toBeNull();
++  });
++
++  it('throws NotFoundError for a missing user', async () => {
++    repo.findOneBy.mockResolvedValue(null);
++
++    await expect(service.updatePhone(user().id, '+15551234567')).rejects.toBeInstanceOf(NotFoundError);
++    expect(repo.save).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/users/users.service.ts b/src/modules/users/users.service.ts
+index 0b403f1..28c4fee 100644
+--- a/src/modules/users/users.service.ts
++++ b/src/modules/users/users.service.ts
+@@ -14,6 +14,12 @@ export class UsersService {
+     return user;
+   }
+ 
++  async updatePhone(id: string, phone: string | null): Promise<User> {
++    const user = await this.findById(id);
++    user.phone = phone;
++    return this.users.save(user);
++  }
++
+   /** Creates the user on first login. Safe under concurrent calls. */
+   async findOrCreateByEmail(email: string): Promise<User> {
+     const normalized = email.trim().toLowerCase();
+diff --git a/test/me.e2e-spec.ts b/test/me.e2e-spec.ts
+new file mode 100644
+index 0000000..83b6a44
+--- /dev/null
++++ b/test/me.e2e-spec.ts
+@@ -0,0 +1,81 @@
++import { createTestApp, type TestContext } from './support/test-app';
++
++describe('Profile /me (e2e)', () => {
++  let ctx: TestContext;
++  let token: string;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    token = await ctx.login('me@example.com');
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const auth = (): [string, string] => ['Authorization', `Bearer ${token}`];
++
++  it('requires a token', async () => {
++    await ctx.http().get('/me').expect(401);
++    await ctx.http().patch('/me').send({ phone: '+15551234567' }).expect(401);
++  });
++
++  it('GET /me returns the profile with a null phone', async () => {
++    const res = await ctx.http().get('/me').set(...auth()).expect(200);
++
++    expect(res.body).toEqual({ id: expect.any(String), email: 'me@example.com', role: 'customer', phone: null });
++  });
++
++  it('PATCH /me updates the phone', async () => {
++    const res = await ctx.http().patch('/me').set(...auth()).send({ phone: '+15551234567' }).expect(200);
++    expect(res.body).toMatchObject({ email: 'me@example.com', phone: '+15551234567' });
++
++    const after = await ctx.http().get('/me').set(...auth()).expect(200);
++    expect(after.body.phone).toBe('+15551234567');
++  });
++
++  it('PATCH /me with null clears the phone', async () => {
++    await ctx.http().patch('/me').set(...auth()).send({ phone: '+15551234567' }).expect(200);
++    const res = await ctx.http().patch('/me').set(...auth()).send({ phone: null }).expect(200);
++    expect(res.body.phone).toBeNull();
++  });
++
++  it.each(['5551234567', '+1234567', '+1234567890123456', '+1 555 123 4567', 15551234567])(
++    'rejects invalid phone %p with 400',
++    async (phone) => {
++      const res = await ctx.http().patch('/me').set(...auth()).send({ phone }).expect(400);
++      expect(res.body.code).toBe('VALIDATION_FAILED');
++    },
++  );
++
++  it('rejects unknown fields with 400 and does not change the role', async () => {
++    const res = await ctx
++      .http()
++      .patch('/me')
++      .set(...auth())
++      .send({ phone: '+15551234567', role: 'admin' })
++      .expect(400);
++    expect(res.body.details).toEqual(expect.arrayContaining([expect.stringContaining('role')]));
++
++    const after = await ctx.http().get('/me').set(...auth()).expect(200);
++    expect(after.body.role).toBe('customer');
++  });
++
++  it('rejects an empty body with 400', async () => {
++    await ctx.http().patch('/me').set(...auth()).send({}).expect(400);
++  });
++
++  it('migration adds the column to a table that already has rows', async () => {
++    // Undo the phone migration, add a row, then run it again.
++    await ctx.dataSource.undoLastMigration();
++    await ctx.dataSource.query(`INSERT INTO users (email) VALUES ('existing@example.com')`);
++
++    const ran = await ctx.dataSource.runMigrations();
++
++    expect(ran.map((m) => m.name)).toEqual(['AddUserPhone1796584205547']);
++    const rows: Array<{ email: string; phone: string | null }> = await ctx.dataSource.query(
++      `SELECT email, phone FROM users WHERE email = 'existing@example.com'`,
++    );
++    expect(rows).toEqual([{ email: 'existing@example.com', phone: null }]);
++  });
++});

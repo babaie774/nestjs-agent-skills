@@ -1,0 +1,233 @@
+diff --git a/src/modules/users/admin-users.controller.ts b/src/modules/users/admin-users.controller.ts
+new file mode 100644
+index 0000000..91ecdaf
+--- /dev/null
++++ b/src/modules/users/admin-users.controller.ts
+@@ -0,0 +1,17 @@
++import { Body, Controller, Param, ParseUUIDPipe, Patch } from '@nestjs/common';
++import { Roles } from '../auth/decorators';
++import { UpdateUserRoleDto, UserResponseDto } from './dto/user.dto';
++import { Role } from './user.entity';
++import { UsersService } from './users.service';
++
++@Roles(Role.Admin)
++@Controller('admin/users')
++export class AdminUsersController {
++  constructor(private readonly users: UsersService) {}
++
++  @Patch(':id/role')
++  async updateRole(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateUserRoleDto): Promise<UserResponseDto> {
++    const user = await this.users.updateRole(id, dto.role);
++    return UserResponseDto.from(user);
++  }
++}
+diff --git a/src/modules/users/dto/user.dto.ts b/src/modules/users/dto/user.dto.ts
+new file mode 100644
+index 0000000..230c9e0
+--- /dev/null
++++ b/src/modules/users/dto/user.dto.ts
+@@ -0,0 +1,19 @@
++import { IsEnum } from 'class-validator';
++import { Role } from '../user.entity';
++import type { User } from '../user.entity';
++
++export class UpdateUserRoleDto {
++  @IsEnum(Role, { message: `role must be one of: ${Object.values(Role).join(', ')}` })
++  role: Role;
++}
++
++/** What the admin API returns for a user. */
++export class UserResponseDto {
++  id: string;
++  email: string;
++  role: Role;
++
++  static from(u: User): UserResponseDto {
++    return { id: u.id, email: u.email, role: u.role };
++  }
++}
+diff --git a/src/modules/users/users.module.ts b/src/modules/users/users.module.ts
+index 3ffa0fb..64faf21 100644
+--- a/src/modules/users/users.module.ts
++++ b/src/modules/users/users.module.ts
+@@ -1,10 +1,12 @@
+ import { Module } from '@nestjs/common';
+ import { TypeOrmModule } from '@nestjs/typeorm';
++import { AdminUsersController } from './admin-users.controller';
+ import { User } from './user.entity';
+ import { UsersService } from './users.service';
+ 
+ @Module({
+   imports: [TypeOrmModule.forFeature([User])],
++  controllers: [AdminUsersController],
+   providers: [UsersService],
+   exports: [UsersService],
+ })
+diff --git a/src/modules/users/users.service.spec.ts b/src/modules/users/users.service.spec.ts
+new file mode 100644
+index 0000000..26d62c1
+--- /dev/null
++++ b/src/modules/users/users.service.spec.ts
+@@ -0,0 +1,53 @@
++import type { Repository } from 'typeorm';
++import { NotFoundError } from '../../common/errors/domain.error';
++import { Role, type User } from './user.entity';
++import { UsersService } from './users.service';
++
++function user(overrides: Partial<User> = {}): User {
++  return {
++    id: '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11',
++    email: 'jane@example.com',
++    role: Role.Customer,
++    createdAt: new Date('2026-01-01T00:00:00Z'),
++    updatedAt: new Date('2026-01-01T00:00:00Z'),
++    ...overrides,
++  };
++}
++
++describe('UsersService.updateRole', () => {
++  let repo: jest.Mocked<Pick<Repository<User>, 'findOneBy' | 'save'>>;
++  let service: UsersService;
++
++  beforeEach(() => {
++    repo = {
++      findOneBy: jest.fn(),
++      save: jest.fn((u: User) => Promise.resolve(u)),
++    } as never;
++    service = new UsersService(repo as unknown as Repository<User>);
++  });
++
++  it('saves the new role', async () => {
++    repo.findOneBy.mockResolvedValue(user());
++
++    const result = await service.updateRole(user().id, Role.Admin);
++
++    expect(result.role).toBe(Role.Admin);
++    expect(repo.save).toHaveBeenCalledWith(expect.objectContaining({ role: Role.Admin }));
++  });
++
++  it('does not write when the role is unchanged', async () => {
++    repo.findOneBy.mockResolvedValue(user({ role: Role.Admin }));
++
++    const result = await service.updateRole(user().id, Role.Admin);
++
++    expect(result.role).toBe(Role.Admin);
++    expect(repo.save).not.toHaveBeenCalled();
++  });
++
++  it('throws NotFoundError for an unknown user', async () => {
++    repo.findOneBy.mockResolvedValue(null);
++
++    await expect(service.updateRole(user().id, Role.Admin)).rejects.toBeInstanceOf(NotFoundError);
++    expect(repo.save).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/users/users.service.ts b/src/modules/users/users.service.ts
+index 0b403f1..ae8d5d7 100644
+--- a/src/modules/users/users.service.ts
++++ b/src/modules/users/users.service.ts
+@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
+ import { InjectRepository } from '@nestjs/typeorm';
+ import { Repository } from 'typeorm';
+ import { NotFoundError } from '../../common/errors/domain.error';
+-import { User } from './user.entity';
++import { Role, User } from './user.entity';
+ 
+ @Injectable()
+ export class UsersService {
+@@ -14,6 +14,13 @@ export class UsersService {
+     return user;
+   }
+ 
++  async updateRole(id: string, role: Role): Promise<User> {
++    const user = await this.findById(id);
++    if (user.role === role) return user;
++    user.role = role;
++    return this.users.save(user);
++  }
++
+   /** Creates the user on first login. Safe under concurrent calls. */
+   async findOrCreateByEmail(email: string): Promise<User> {
+     const normalized = email.trim().toLowerCase();
+diff --git a/test/app.e2e-spec.ts b/test/app.e2e-spec.ts
+index 7fbd672..02fcd54 100644
+--- a/test/app.e2e-spec.ts
++++ b/test/app.e2e-spec.ts
+@@ -93,6 +93,77 @@ describe('Shop API (e2e)', () => {
+     });
+   });
+ 
++  describe('admin users', () => {
++    const userIdByEmail = async (email: string): Promise<string> => {
++      const rows: { id: string }[] = await ctx.dataSource.query('SELECT id FROM users WHERE email = $1', [email]);
++      return rows[0].id;
++    };
++
++    it('lets an admin change a user role', async () => {
++      await ctx.login('promote@example.com');
++      const id = await userIdByEmail('promote@example.com');
++
++      const res = await ctx
++        .http()
++        .patch(`/admin/users/${id}/role`)
++        .set('Authorization', `Bearer ${adminToken}`)
++        .send({ role: 'admin' })
++        .expect(200);
++      expect(res.body).toEqual({ id, email: 'promote@example.com', role: 'admin' });
++
++      const back = await ctx
++        .http()
++        .patch(`/admin/users/${id}/role`)
++        .set('Authorization', `Bearer ${adminToken}`)
++        .send({ role: 'customer' })
++        .expect(200);
++      expect(back.body).toEqual({ id, email: 'promote@example.com', role: 'customer' });
++    });
++
++    it('forbids customers', async () => {
++      const id = await userIdByEmail('jane@example.com');
++      const res = await ctx
++        .http()
++        .patch(`/admin/users/${id}/role`)
++        .set('Authorization', `Bearer ${customerToken}`)
++        .send({ role: 'admin' })
++        .expect(403);
++      expect(res.body.code).toBe('FORBIDDEN');
++
++      const rows: { role: string }[] = await ctx.dataSource.query('SELECT role FROM users WHERE id = $1', [id]);
++      expect(rows[0].role).toBe('customer');
++    });
++
++    it('requires a token', async () => {
++      await ctx.http().patch('/admin/users/7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11/role').send({ role: 'admin' }).expect(401);
++    });
++
++    it('returns 404 for an unknown user', async () => {
++      const res = await ctx
++        .http()
++        .patch('/admin/users/7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11/role')
++        .set('Authorization', `Bearer ${adminToken}`)
++        .send({ role: 'admin' })
++        .expect(404);
++      expect(res.body.code).toBe('NOT_FOUND');
++    });
++
++    it.each([[{ role: 'superuser' }], [{}], [{ role: 'admin', extra: true }]])('returns 400 for an invalid body %j', async (body) => {
++      const id = await userIdByEmail('jane@example.com');
++      const res = await ctx
++        .http()
++        .patch(`/admin/users/${id}/role`)
++        .set('Authorization', `Bearer ${adminToken}`)
++        .send(body)
++        .expect(400);
++      expect(res.body.code).toBe('VALIDATION_FAILED');
++    });
++
++    it('returns 400 for a malformed id', async () => {
++      await ctx.http().patch('/admin/users/not-a-uuid/role').set('Authorization', `Bearer ${adminToken}`).send({ role: 'admin' }).expect(400);
++    });
++  });
++
+   describe('orders', () => {
+     it('creates an order once per Idempotency-Key and decrements stock once', async () => {
+       const product = await createProduct('MUG-1', 5, 1200);

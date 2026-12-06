@@ -1,0 +1,57 @@
+{
+  "task": "05",
+  "mode": "baseline",
+  "run": 1,
+  "agent": "claude-code-subagent",
+  "agentExit": 0,
+  "seconds": 146,
+  "typecheck": {
+    "ok": true,
+    "errors": 0
+  },
+  "lint": {
+    "errors": 0,
+    "warnings": 0
+  },
+  "unit": {
+    "passed": 41,
+    "failed": 0,
+    "total": 41,
+    "suitesFailed": 0
+  },
+  "e2e": {
+    "passed": 17,
+    "failed": 0,
+    "total": 17,
+    "suitesFailed": 0
+  },
+  "hidden": {
+    "passed": 2,
+    "failed": 0,
+    "total": 2,
+    "suitesFailed": 0
+  },
+  "review": {
+    "boundaryErrors": 0,
+    "migrationErrors": 0,
+    "migrationWarnings": 0,
+    "loggingErrors": 0,
+    "loggingWarnings": 0,
+    "untestedFiles": 3,
+    "issues": 3
+  },
+  "schema": {
+    "migrationsRun": true,
+    "inSync": true
+  },
+  "diff": {
+    "shortstat": "6 files changed, 117 insertions(+), 9 deletions(-)",
+    "newFiles": 5
+  },
+  "usage": {
+    "costUsd": null,
+    "turns": 11,
+    "durationMs": 146840,
+    "tokens": 80713
+  }
+}

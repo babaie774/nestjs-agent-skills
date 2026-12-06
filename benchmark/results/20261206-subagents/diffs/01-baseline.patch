@@ -1,0 +1,418 @@
+diff --git a/src/modules/products/dto/product-list-query.dto.spec.ts b/src/modules/products/dto/product-list-query.dto.spec.ts
+new file mode 100644
+index 0000000..ec61873
+--- /dev/null
++++ b/src/modules/products/dto/product-list-query.dto.spec.ts
+@@ -0,0 +1,46 @@
++import { plainToInstance } from 'class-transformer';
++import { validateSync } from 'class-validator';
++import { ProductListQueryDto } from './product-list-query.dto';
++
++function parse(query: Record<string, unknown>): { dto: ProductListQueryDto; errors: string[] } {
++  const dto = plainToInstance(ProductListQueryDto, query);
++  const errors = validateSync(dto, { whitelist: true, forbidNonWhitelisted: true }).map((e) => e.property);
++  return { dto, errors };
++}
++
++describe('ProductListQueryDto', () => {
++  it('accepts valid filters and converts prices to numbers', () => {
++    const { dto, errors } = parse({ search: '  Mug ', minPriceCents: '0', maxPriceCents: '1500', page: '2', limit: '10' });
++
++    expect(errors).toEqual([]);
++    expect(dto).toMatchObject({ search: 'Mug', minPriceCents: 0, maxPriceCents: 1500, page: 2, limit: 10 });
++  });
++
++  it('accepts no filters at all', () => {
++    expect(parse({}).errors).toEqual([]);
++  });
++
++  it('accepts equal min and max (inclusive range)', () => {
++    expect(parse({ minPriceCents: '500', maxPriceCents: '500' }).errors).toEqual([]);
++  });
++
++  it('accepts a 100 char search', () => {
++    expect(parse({ search: 'a'.repeat(100) }).errors).toEqual([]);
++  });
++
++  it.each([
++    [{ search: '' }, 'search'],
++    [{ search: '   ' }, 'search'],
++    [{ search: 'a'.repeat(101) }, 'search'],
++    [{ search: ['a', 'b'] }, 'search'],
++    [{ minPriceCents: '-1' }, 'minPriceCents'],
++    [{ minPriceCents: '' }, 'minPriceCents'],
++    [{ minPriceCents: '1.5' }, 'minPriceCents'],
++    [{ minPriceCents: 'abc' }, 'minPriceCents'],
++    [{ maxPriceCents: '-5' }, 'maxPriceCents'],
++    [{ maxPriceCents: '9999999999' }, 'maxPriceCents'],
++    [{ minPriceCents: '200', maxPriceCents: '100' }, 'maxPriceCents'],
++  ])('rejects %j', (query, property) => {
++    expect(parse(query).errors).toContain(property);
++  });
++});
+diff --git a/src/modules/products/dto/product-list-query.dto.ts b/src/modules/products/dto/product-list-query.dto.ts
+new file mode 100644
+index 0000000..9f67281
+--- /dev/null
++++ b/src/modules/products/dto/product-list-query.dto.ts
+@@ -0,0 +1,66 @@
++import { Transform } from 'class-transformer';
++import {
++  IsInt,
++  IsOptional,
++  IsString,
++  Length,
++  Max,
++  Min,
++  ValidationArguments,
++  ValidatorConstraint,
++  ValidatorConstraintInterface,
++  Validate,
++} from 'class-validator';
++import { PaginationQueryDto } from '../../../common/pagination/pagination.dto';
++
++/** Largest value a PostgreSQL `integer` column can hold. */
++const PG_INT_MAX = 2_147_483_647;
++
++const trim = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
++
++/**
++ * Converts only plain digit strings to numbers. Anything else (`''`, `'1.5'`, `'abc'`, `'-1'`)
++ * is left as is or parsed as-is so that `@IsInt` / `@Min` reject it with a 400.
++ * (`Number('')` would silently become 0, so we avoid a plain `@Type(() => Number)`.)
++ */
++const toInt = ({ value }: { value: unknown }): unknown => {
++  if (typeof value !== 'string') return value;
++  return /^-?\d+$/.test(value.trim()) ? Number(value.trim()) : value;
++};
++
++@ValidatorConstraint({ name: 'priceRange', async: false })
++class PriceRangeConstraint implements ValidatorConstraintInterface {
++  validate(_value: unknown, args: ValidationArguments): boolean {
++    const { minPriceCents, maxPriceCents } = args.object as ProductListQueryDto;
++    if (typeof minPriceCents !== 'number' || typeof maxPriceCents !== 'number') return true;
++    return minPriceCents <= maxPriceCents;
++  }
++
++  defaultMessage(): string {
++    return 'maxPriceCents must be greater than or equal to minPriceCents';
++  }
++}
++
++export class ProductListQueryDto extends PaginationQueryDto {
++  /** Case-insensitive substring match on name or SKU. */
++  @IsOptional()
++  @Transform(trim)
++  @IsString()
++  @Length(1, 100)
++  search?: string;
++
++  @IsOptional()
++  @Transform(toInt)
++  @IsInt()
++  @Min(0)
++  @Max(PG_INT_MAX)
++  minPriceCents?: number;
++
++  @IsOptional()
++  @Transform(toInt)
++  @IsInt()
++  @Min(0)
++  @Max(PG_INT_MAX)
++  @Validate(PriceRangeConstraint)
++  maxPriceCents?: number;
++}
+diff --git a/src/modules/products/products.controller.ts b/src/modules/products/products.controller.ts
+index b529db0..ce27797 100644
+--- a/src/modules/products/products.controller.ts
++++ b/src/modules/products/products.controller.ts
+@@ -1,5 +1,6 @@
+ import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+-import { PaginationQueryDto, type Paginated } from '../../common/pagination/pagination.dto';
++import type { Paginated } from '../../common/pagination/pagination.dto';
++import { ProductListQueryDto } from './dto/product-list-query.dto';
+ import { Public, Roles } from '../auth/decorators';
+ import { Role } from '../users/user.entity';
+ import { CreateProductDto, ProductResponseDto, UpdateProductDto } from './dto/product.dto';
+@@ -11,7 +12,7 @@ export class ProductsController {
+ 
+   @Public()
+   @Get()
+-  list(@Query() query: PaginationQueryDto): Promise<Paginated<ProductResponseDto>> {
++  list(@Query() query: ProductListQueryDto): Promise<Paginated<ProductResponseDto>> {
+     return this.products.list(query);
+   }
+ 
+diff --git a/src/modules/products/products.service.spec.ts b/src/modules/products/products.service.spec.ts
+index e7990c8..873d4a4 100644
+--- a/src/modules/products/products.service.spec.ts
++++ b/src/modules/products/products.service.spec.ts
+@@ -1,9 +1,9 @@
+ import type Redis from 'ioredis';
+-import type { Repository } from 'typeorm';
++import { type FindManyOptions, FindOperator, type Repository } from 'typeorm';
+ import { FakeRedis } from '../../../test/support/fake-redis';
+ import { NotFoundError } from '../../common/errors/domain.error';
+-import { PaginationQueryDto } from '../../common/pagination/pagination.dto';
+ import { CacheService } from '../../infra/redis/cache.service';
++import { ProductListQueryDto } from './dto/product-list-query.dto';
+ import type { Product } from './product.entity';
+ import { ProductsService } from './products.service';
+ 
+@@ -40,7 +40,7 @@ describe('ProductsService', () => {
+ 
+   it('caches list pages', async () => {
+     repo.findAndCount.mockResolvedValue([[product()], 1]);
+-    const query = Object.assign(new PaginationQueryDto(), { page: 1, limit: 20 });
++    const query = Object.assign(new ProductListQueryDto(), { page: 1, limit: 20 });
+ 
+     const first = await service.list(query);
+     const second = await service.list(query);
+@@ -55,7 +55,7 @@ describe('ProductsService', () => {
+     repo.findAndCount.mockResolvedValue([[p], 1]);
+     repo.findOneBy.mockResolvedValue(p);
+     repo.save.mockImplementation((entity) => Promise.resolve(entity as Product));
+-    const query = new PaginationQueryDto();
++    const query = new ProductListQueryDto();
+ 
+     await service.list(query);
+     await service.update(p.id, { name: 'Tea mug' });
+@@ -64,6 +64,77 @@ describe('ProductsService', () => {
+     expect(repo.findAndCount).toHaveBeenCalledTimes(2);
+   });
+ 
++  const listQuery = (filters: Partial<ProductListQueryDto> = {}): ProductListQueryDto =>
++    Object.assign(new ProductListQueryDto(), filters);
++  const lastWhere = (): unknown => (repo.findAndCount.mock.calls.at(-1)?.[0] as FindManyOptions<Product>).where;
++
++  it('lists only active products when no filters are given', async () => {
++    repo.findAndCount.mockResolvedValue([[], 0]);
++
++    await service.list(listQuery());
++
++    expect(lastWhere()).toEqual({ isActive: true });
++  });
++
++  it('searches name OR sku case-insensitively and escapes LIKE wildcards', async () => {
++    repo.findAndCount.mockResolvedValue([[], 0]);
++
++    await service.list(listQuery({ search: '50%_off\\' }));
++
++    const where = lastWhere() as Array<Record<string, unknown>>;
++    expect(where).toHaveLength(2);
++    const [byName, bySku] = where;
++    expect(byName.isActive).toBe(true);
++    expect(bySku.isActive).toBe(true);
++    const nameOp = byName.name as FindOperator<string>;
++    const skuOp = bySku.sku as FindOperator<string>;
++    expect(nameOp.type).toBe('ilike');
++    expect(skuOp.type).toBe('ilike');
++    expect(nameOp.value).toBe('%50\\%\\_off\\\\%');
++    expect(skuOp.value).toBe(nameOp.value);
++  });
++
++  it.each([
++    [{ minPriceCents: 100, maxPriceCents: 200 }, 'between', [100, 200]],
++    [{ minPriceCents: 100 }, 'moreThanOrEqual', 100],
++    [{ maxPriceCents: 200 }, 'lessThanOrEqual', 200],
++    [{ minPriceCents: 0 }, 'moreThanOrEqual', 0],
++  ])('applies an inclusive price filter %j', async (filters, type, value) => {
++    repo.findAndCount.mockResolvedValue([[], 0]);
++
++    await service.list(listQuery({ ...filters, search: 'mug' }));
++
++    for (const cond of lastWhere() as Array<Record<string, unknown>>) {
++      const op = cond.priceCents as FindOperator<number>;
++      expect(op.type).toBe(type);
++      expect(op.value).toEqual(value);
++    }
++  });
++
++  it('caches each filter combination separately', async () => {
++    repo.findAndCount.mockResolvedValue([[product()], 1]);
++
++    await service.list(listQuery({ search: 'mug' }));
++    await service.list(listQuery({ search: 'MUG' })); // same search, other case: cache hit
++    await service.list(listQuery({ search: 'tea' }));
++    await service.list(listQuery({ search: 'mug', minPriceCents: 1 }));
++    await service.list(listQuery());
++
++    expect(repo.findAndCount).toHaveBeenCalledTimes(4);
++  });
++
++  it('invalidates search results after a create', async () => {
++    repo.findAndCount.mockResolvedValue([[], 0]);
++    repo.save.mockImplementation((entity) => Promise.resolve(product(entity as Partial<Product>)));
++    const query = listQuery({ search: 'mug' });
++
++    await service.list(query);
++    await service.create({ sku: 'MUG-002', name: 'Big mug', priceCents: 1500 });
++    await service.list(query);
++
++    expect(repo.findAndCount).toHaveBeenCalledTimes(2);
++  });
++
+   it('throws NotFoundError for a missing product', async () => {
+     repo.findOneBy.mockResolvedValue(null);
+ 
+diff --git a/src/modules/products/products.service.ts b/src/modules/products/products.service.ts
+index d85fd72..e87a4b2 100644
+--- a/src/modules/products/products.service.ts
++++ b/src/modules/products/products.service.ts
+@@ -1,10 +1,12 @@
+ import { Injectable } from '@nestjs/common';
+ import { InjectRepository } from '@nestjs/typeorm';
+-import { Repository } from 'typeorm';
++import { createHash } from 'node:crypto';
++import { Between, type FindOptionsWhere, ILike, LessThanOrEqual, MoreThanOrEqual, Repository } from 'typeorm';
+ import { isUniqueViolation } from '../../common/errors/db-errors';
+ import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
+-import { paginate, type Paginated, PaginationQueryDto } from '../../common/pagination/pagination.dto';
++import { paginate, type Paginated } from '../../common/pagination/pagination.dto';
+ import { CacheService } from '../../infra/redis/cache.service';
++import { ProductListQueryDto } from './dto/product-list-query.dto';
+ import { CreateProductDto, ProductResponseDto, UpdateProductDto } from './dto/product.dto';
+ import { Product } from './product.entity';
+ 
+@@ -19,12 +21,12 @@ export class ProductsService {
+     private readonly cache: CacheService,
+   ) {}
+ 
+-  async list(query: PaginationQueryDto): Promise<Paginated<ProductResponseDto>> {
++  async list(query: ProductListQueryDto): Promise<Paginated<ProductResponseDto>> {
+     const version = await this.cache.namespaceVersion(NAMESPACE);
+-    const key = this.cache.key(NAMESPACE, 'list', `v${version}`, `p${query.page}`, `l${query.limit}`);
++    const key = this.cache.key(NAMESPACE, 'list', `v${version}`, `p${query.page}`, `l${query.limit}`, `f${this.filterHash(query)}`);
+     return this.cache.getOrSet(key, LIST_TTL_SECONDS, async () => {
+       const [rows, total] = await this.products.findAndCount({
+-        where: { isActive: true },
++        where: this.listWhere(query),
+         order: { createdAt: 'DESC', id: 'ASC' },
+         skip: query.offset,
+         take: query.limit,
+@@ -73,7 +75,34 @@ export class ProductsService {
+     await this.cache.bumpNamespace(NAMESPACE);
+   }
+ 
++  private listWhere(query: ProductListQueryDto): FindOptionsWhere<Product> | FindOptionsWhere<Product>[] {
++    const base: FindOptionsWhere<Product> = { isActive: true };
++    const { minPriceCents: min, maxPriceCents: max } = query;
++    if (min !== undefined && max !== undefined) base.priceCents = Between(min, max);
++    else if (min !== undefined) base.priceCents = MoreThanOrEqual(min);
++    else if (max !== undefined) base.priceCents = LessThanOrEqual(max);
++
++    if (!query.search) return base;
++    const pattern = `%${escapeLike(query.search)}%`;
++    // An array of conditions is OR-ed: (name ILIKE ... OR sku ILIKE ...) AND the shared filters.
++    return [
++      { ...base, name: ILike(pattern) },
++      { ...base, sku: ILike(pattern) },
++    ];
++  }
++
++  /** Short, key-safe id for the filter set. Search is case-insensitive, so it is lowercased. */
++  private filterHash(query: ProductListQueryDto): string {
++    const filters = [query.search?.toLowerCase() ?? null, query.minPriceCents ?? null, query.maxPriceCents ?? null];
++    return createHash('sha256').update(JSON.stringify(filters)).digest('hex').slice(0, 32);
++  }
++
+   private itemKey(id: string): string {
+     return this.cache.key(NAMESPACE, 'item', id);
+   }
+ }
++
++/** Escape LIKE wildcards so user input is matched literally (PostgreSQL's default escape is a backslash). */
++function escapeLike(value: string): string {
++  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
++}
+diff --git a/test/app.e2e-spec.ts b/test/app.e2e-spec.ts
+index 7fbd672..676ab62 100644
+--- a/test/app.e2e-spec.ts
++++ b/test/app.e2e-spec.ts
+@@ -93,6 +93,86 @@ describe('Shop API (e2e)', () => {
+     });
+   });
+ 
++  describe('product search and price filter', () => {
++    const ids = async (query: string): Promise<string[]> => {
++      const res = await ctx.http().get(`/products?limit=100&${query}`).expect(200);
++      return (res.body.items as ProductBody[]).map((p) => p.id);
++    };
++    const createNamed = async (sku: string, name: string, priceCents: number): Promise<ProductBody> => {
++      const res = await ctx
++        .http()
++        .post('/products')
++        .set('Authorization', `Bearer ${adminToken}`)
++        .send({ sku, name, priceCents, stock: 5 })
++        .expect(201);
++      return res.body as ProductBody;
++    };
++
++    let kettle: ProductBody;
++    let teapot: ProductBody;
++    let percent: ProductBody;
++
++    beforeAll(async () => {
++      kettle = await createNamed('SRCH-KETTLE', 'Steel Kettle', 1000);
++      teapot = await createNamed('SRCH-TEAPOT', 'Glass teapot', 2500);
++      percent = await createNamed('SRCH-PCT', '100% cotton towel', 4000);
++    });
++
++    it('matches name case-insensitively', async () => {
++      const found = await ids('search=kETTle');
++      expect(found).toEqual([kettle.id]);
++    });
++
++    it('matches sku case-insensitively', async () => {
++      const found = await ids('search=srch-teapot');
++      expect(found).toEqual([teapot.id]);
++    });
++
++    it('treats LIKE wildcards literally', async () => {
++      expect(await ids(`search=${encodeURIComponent('100%')}`)).toEqual([percent.id]);
++      expect(await ids(`search=${encodeURIComponent('%')}`)).toEqual([percent.id]);
++      expect(await ids('search=_')).toEqual([]);
++    });
++
++    it('filters by an inclusive price range', async () => {
++      const found = await ids('search=srch&minPriceCents=1000&maxPriceCents=2500');
++      expect(found.sort()).toEqual([kettle.id, teapot.id].sort());
++      expect(await ids('search=srch&minPriceCents=2501')).toEqual([percent.id]);
++      expect(await ids('search=srch&maxPriceCents=1000')).toEqual([kettle.id]);
++    });
++
++    it('keeps pagination and the response shape', async () => {
++      const res = await ctx.http().get('/products?search=srch&page=2&limit=2').expect(200);
++      expect(Object.keys(res.body as object).sort()).toEqual(['items', 'limit', 'page', 'total']);
++      expect(res.body).toMatchObject({ total: 3, page: 2, limit: 2 });
++      expect(res.body.items).toHaveLength(1);
++    });
++
++    it('shows a newly created product in cached search results right away', async () => {
++      expect(await ids('search=lantern')).toEqual([]);
++      const lantern = await createNamed('SRCH-LANTERN', 'Camping Lantern', 3000);
++
++      expect(await ids('search=lantern')).toEqual([lantern.id]);
++      expect(await ids('search=LANTERN&minPriceCents=3000&maxPriceCents=3000')).toEqual([lantern.id]);
++    });
++
++    it.each([
++      'minPriceCents=-1',
++      'maxPriceCents=-1',
++      'minPriceCents=1.5',
++      'minPriceCents=abc',
++      'minPriceCents=',
++      'maxPriceCents=99999999999',
++      'minPriceCents=500&maxPriceCents=100',
++      'search=',
++      `search=${'a'.repeat(101)}`,
++      'search=a&search=b',
++    ])('returns 400 for %s', async (query) => {
++      const res = await ctx.http().get(`/products?${query}`).expect(400);
++      expect(res.body.code).toBe('VALIDATION_FAILED');
++    });
++  });
++
+   describe('orders', () => {
+     it('creates an order once per Idempotency-Key and decrements stock once', async () => {
+       const product = await createProduct('MUG-1', 5, 1200);

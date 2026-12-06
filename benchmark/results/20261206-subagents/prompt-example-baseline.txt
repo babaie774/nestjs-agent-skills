@@ -1,0 +1,23 @@
+You are a software engineer working in the NestJS repository at /tmp/bench/01-baseline.
+Work only inside /tmp/bench/01-baseline. Do not read, list or write any other folder on this machine (the npm cache is fine). Do not start, stop or reconfigure PostgreSQL or Redis. Do not run git commit.
+Run commands from /tmp/bench/01-baseline (for example `cd /tmp/bench/01-baseline && npm test`).
+
+Your task:
+
+# Task 01: Product search and price filter
+
+Extend `GET /products` (public) with optional query parameters:
+
+- `search`: string, 1–100 chars. Case-insensitive match on product `name` or `sku`.
+- `minPriceCents`, `maxPriceCents`: integers >= 0. Inclusive.
+
+Rules:
+- Keep pagination (`page`, `limit`) and the existing response shape `{ items, total, page, limit }`.
+- Invalid values (for example `minPriceCents=-1` or `search=` longer than 100 chars) return 400.
+- Results stay cached, and a newly created product shows up in search results right away.
+- Add tests.
+
+Work only inside this repository. PostgreSQL and Redis are running (connection settings are in
+test/support/e2e-env.ts). When you are done, typecheck, lint, unit tests and e2e tests must pass.
+
+When you are finished, reply with a short summary (max 10 lines) of what you changed and the final test results.

@@ -1,0 +1,759 @@
+diff --git a/src/app.module.ts b/src/app.module.ts
+index 5522419..efc63a9 100644
+--- a/src/app.module.ts
++++ b/src/app.module.ts
+@@ -7,6 +7,7 @@ import { LoggingModule } from './infra/logging/logging.module';
+ import { QueueModule } from './infra/queue/queue.module';
+ import { RedisModule } from './infra/redis/redis.module';
+ import { AuthModule } from './modules/auth/auth.module';
++import { CouponsModule } from './modules/coupons/coupons.module';
+ import { NotificationsModule } from './modules/notifications/notifications.module';
+ import { OrdersModule } from './modules/orders/orders.module';
+ import { ProductsModule } from './modules/products/products.module';
+@@ -22,6 +23,7 @@ import { UsersModule } from './modules/users/users.module';
+     AuthModule,
+     UsersModule,
+     ProductsModule,
++    CouponsModule,
+     OrdersModule,
+     NotificationsModule,
+   ],
+diff --git a/src/migrations/1796587234869-AddCoupons.ts b/src/migrations/1796587234869-AddCoupons.ts
+new file mode 100644
+index 0000000..ddc203a
+--- /dev/null
++++ b/src/migrations/1796587234869-AddCoupons.ts
+@@ -0,0 +1,20 @@
++import { MigrationInterface, QueryRunner } from "typeorm";
++
++export class AddCoupons1796587234869 implements MigrationInterface {
++    name = 'AddCoupons1796587234869'
++
++    public async up(queryRunner: QueryRunner): Promise<void> {
++        await queryRunner.query(`CREATE TABLE "coupons" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "code" character varying(32) NOT NULL, "percent_off" integer NOT NULL, "max_uses" integer NOT NULL, "used_count" integer NOT NULL DEFAULT '0', "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), "updated_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "CHK_d9be40e20483c7606985b83948" CHECK ("used_count" >= 0 AND "used_count" <= "max_uses"), CONSTRAINT "CHK_7f8c3dafb3a84c1730721554fa" CHECK ("max_uses" >= 1), CONSTRAINT "CHK_fef22f127720979a5a4cdfba00" CHECK ("percent_off" BETWEEN 1 AND 90), CONSTRAINT "PK_d7ea8864a0150183770f3e9a8cb" PRIMARY KEY ("id"))`);
++        await queryRunner.query(`CREATE UNIQUE INDEX "IDX_e025109230e82925843f2a14c4" ON "coupons"  ("code") `);
++        await queryRunner.query(`ALTER TABLE "orders" ADD "discount_cents" integer NOT NULL DEFAULT '0'`);
++        await queryRunner.query(`ALTER TABLE "orders" ADD "coupon_code" character varying(32)`);
++    }
++
++    public async down(queryRunner: QueryRunner): Promise<void> {
++        await queryRunner.query(`ALTER TABLE "orders" DROP COLUMN "coupon_code"`);
++        await queryRunner.query(`ALTER TABLE "orders" DROP COLUMN "discount_cents"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_e025109230e82925843f2a14c4"`);
++        await queryRunner.query(`DROP TABLE "coupons"`);
++    }
++
++}
+diff --git a/src/modules/coupons/coupon.entity.ts b/src/modules/coupons/coupon.entity.ts
+new file mode 100644
+index 0000000..eac797d
+--- /dev/null
++++ b/src/modules/coupons/coupon.entity.ts
+@@ -0,0 +1,30 @@
++import { Check, Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn } from 'typeorm';
++
++@Entity('coupons')
++@Check('"percent_off" BETWEEN 1 AND 90')
++@Check('"max_uses" >= 1')
++@Check('"used_count" >= 0 AND "used_count" <= "max_uses"')
++export class Coupon {
++  @PrimaryGeneratedColumn('uuid')
++  id: string;
++
++  @Index({ unique: true })
++  @Column({ type: 'varchar', length: 32 })
++  code: string;
++
++  @Column({ type: 'integer' })
++  percentOff: number;
++
++  @Column({ type: 'integer' })
++  maxUses: number;
++
++  /** Incremented atomically when an order redeems the coupon. Never above maxUses (DB check). */
++  @Column({ type: 'integer', default: 0 })
++  usedCount: number;
++
++  @CreateDateColumn({ type: 'timestamptz' })
++  createdAt: Date;
++
++  @UpdateDateColumn({ type: 'timestamptz' })
++  updatedAt: Date;
++}
+diff --git a/src/modules/coupons/coupons.controller.ts b/src/modules/coupons/coupons.controller.ts
+new file mode 100644
+index 0000000..8b78fdb
+--- /dev/null
++++ b/src/modules/coupons/coupons.controller.ts
+@@ -0,0 +1,16 @@
++import { Body, Controller, Post } from '@nestjs/common';
++import { Roles } from '../auth/decorators';
++import { Role } from '../users/user.entity';
++import { CouponsService } from './coupons.service';
++import { CouponResponseDto, CreateCouponDto } from './dto/coupon.dto';
++
++@Controller('coupons')
++export class CouponsController {
++  constructor(private readonly coupons: CouponsService) {}
++
++  @Roles(Role.Admin)
++  @Post()
++  create(@Body() dto: CreateCouponDto): Promise<CouponResponseDto> {
++    return this.coupons.create(dto);
++  }
++}
+diff --git a/src/modules/coupons/coupons.module.ts b/src/modules/coupons/coupons.module.ts
+new file mode 100644
+index 0000000..527d232
+--- /dev/null
++++ b/src/modules/coupons/coupons.module.ts
+@@ -0,0 +1,13 @@
++import { Module } from '@nestjs/common';
++import { TypeOrmModule } from '@nestjs/typeorm';
++import { Coupon } from './coupon.entity';
++import { CouponsController } from './coupons.controller';
++import { CouponsService } from './coupons.service';
++
++@Module({
++  imports: [TypeOrmModule.forFeature([Coupon])],
++  controllers: [CouponsController],
++  providers: [CouponsService],
++  exports: [CouponsService],
++})
++export class CouponsModule {}
+diff --git a/src/modules/coupons/coupons.service.spec.ts b/src/modules/coupons/coupons.service.spec.ts
+new file mode 100644
+index 0000000..44b0a88
+--- /dev/null
++++ b/src/modules/coupons/coupons.service.spec.ts
+@@ -0,0 +1,90 @@
++import { QueryFailedError, type EntityManager, type Repository } from 'typeorm';
++import { BusinessRuleError, ConflictError } from '../../common/errors/domain.error';
++import type { Coupon } from './coupon.entity';
++import { CouponsService, discountCents } from './coupons.service';
++
++function coupon(overrides: Partial<Coupon> = {}): Coupon {
++  return {
++    id: '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11',
++    code: 'SAVE10',
++    percentOff: 10,
++    maxUses: 5,
++    usedCount: 0,
++    createdAt: new Date('2026-01-01T00:00:00Z'),
++    updatedAt: new Date('2026-01-01T00:00:00Z'),
++    ...overrides,
++  };
++}
++
++/** A manager whose update query builder returns the given RETURNING rows. */
++function managerReturning(rows: Array<{ percent_off: number }>): { manager: EntityManager; where: jest.Mock } {
++  const where = jest.fn();
++  const qb = {
++    update: jest.fn().mockReturnThis(),
++    set: jest.fn().mockReturnThis(),
++    where: where.mockReturnThis(),
++    returning: jest.fn().mockReturnThis(),
++    execute: jest.fn().mockResolvedValue({ raw: rows, affected: rows.length, generatedMaps: [] }),
++  };
++  return { manager: { createQueryBuilder: () => qb } as unknown as EntityManager, where };
++}
++
++describe('CouponsService', () => {
++  let repo: jest.Mocked<Pick<Repository<Coupon>, 'save' | 'create'>>;
++  let service: CouponsService;
++
++  beforeEach(() => {
++    repo = { save: jest.fn(), create: jest.fn((dto) => dto as Coupon) } as never;
++    service = new CouponsService(repo as unknown as Repository<Coupon>);
++  });
++
++  it('creates a coupon with no uses yet', async () => {
++    repo.save.mockImplementation((c) => Promise.resolve(coupon(c as Partial<Coupon>)));
++
++    const result = await service.create({ code: 'SAVE10', percentOff: 10, maxUses: 5 });
++
++    expect(result).toMatchObject({ code: 'SAVE10', percentOff: 10, maxUses: 5, usedCount: 0 });
++  });
++
++  it('throws ConflictError for a duplicate code', async () => {
++    const unique = new QueryFailedError('INSERT', [], Object.assign(new Error('duplicate'), { code: '23505' }));
++    repo.save.mockRejectedValue(unique);
++
++    await expect(service.create({ code: 'SAVE10', percentOff: 10, maxUses: 5 })).rejects.toBeInstanceOf(ConflictError);
++  });
++
++  it('does not hide other database errors', async () => {
++    repo.save.mockRejectedValue(new Error('connection lost'));
++
++    await expect(service.create({ code: 'SAVE10', percentOff: 10, maxUses: 5 })).rejects.toThrow('connection lost');
++  });
++
++  it('redeems a coupon with uses left and returns its percent', async () => {
++    const { manager, where } = managerReturning([{ percent_off: 25 }]);
++
++    const result = await service.redeem(manager, 'SAVE25');
++
++    expect(result).toEqual({ code: 'SAVE25', percentOff: 25 });
++    expect(where).toHaveBeenCalledWith(expect.stringContaining('"used_count" < "max_uses"'), { code: 'SAVE25' });
++  });
++
++  it('throws BusinessRuleError when the coupon is unknown or used up', async () => {
++    const { manager } = managerReturning([]);
++
++    await expect(service.redeem(manager, 'NOPE')).rejects.toBeInstanceOf(BusinessRuleError);
++  });
++});
++
++describe('discountCents', () => {
++  it('rounds the discount down', () => {
++    expect(discountCents(999, 15)).toBe(149);
++  });
++
++  it('is exact for round numbers', () => {
++    expect(discountCents(2000, 50)).toBe(1000);
++  });
++
++  it('is zero for an empty total', () => {
++    expect(discountCents(0, 90)).toBe(0);
++  });
++});
+diff --git a/src/modules/coupons/coupons.service.ts b/src/modules/coupons/coupons.service.ts
+new file mode 100644
+index 0000000..394875b
+--- /dev/null
++++ b/src/modules/coupons/coupons.service.ts
+@@ -0,0 +1,54 @@
++import { Injectable } from '@nestjs/common';
++import { InjectRepository } from '@nestjs/typeorm';
++import { EntityManager, Repository } from 'typeorm';
++import { isUniqueViolation } from '../../common/errors/db-errors';
++import { BusinessRuleError, ConflictError } from '../../common/errors/domain.error';
++import { Coupon } from './coupon.entity';
++import { CouponResponseDto, CreateCouponDto } from './dto/coupon.dto';
++
++export interface RedeemedCoupon {
++  code: string;
++  percentOff: number;
++}
++
++@Injectable()
++export class CouponsService {
++  constructor(@InjectRepository(Coupon) private readonly coupons: Repository<Coupon>) {}
++
++  async create(dto: CreateCouponDto): Promise<CouponResponseDto> {
++    try {
++      const saved = await this.coupons.save(this.coupons.create({ ...dto, usedCount: 0 }));
++      return CouponResponseDto.from(saved);
++    } catch (err) {
++      if (isUniqueViolation(err)) throw new ConflictError(`Coupon ${dto.code} already exists`);
++      throw err;
++    }
++  }
++
++  /**
++   * Uses up one redemption of the coupon inside the caller's transaction.
++   * A single conditional UPDATE is atomic in PostgreSQL: parallel requests queue on the row
++   * lock and re-check `used_count < max_uses`, so the coupon is never used more than maxUses
++   * times. If the caller's transaction rolls back, the redemption is rolled back too.
++   */
++  async redeem(manager: EntityManager, code: string): Promise<RedeemedCoupon> {
++    const result = await manager
++      .createQueryBuilder()
++      .update(Coupon)
++      .set({ usedCount: () => '"used_count" + 1' })
++      .where('"code" = :code AND "used_count" < "max_uses"', { code })
++      .returning('"percent_off"')
++      .execute();
++    const updated = (result.raw as Array<{ percent_off: number }>)[0];
++    if (!updated) {
++      // Same error for "unknown" and "used up", so codes cannot be probed by their error.
++      throw new BusinessRuleError(`Coupon ${code} is not valid or has no uses left`, { couponCode: code });
++    }
++    return { code, percentOff: updated.percent_off };
++  }
++}
++
++/** Discount in cents, rounded down so the shop never gives more than percentOff. */
++export function discountCents(totalCents: number, percentOff: number): number {
++  return Math.floor((totalCents * percentOff) / 100);
++}
+diff --git a/src/modules/coupons/dto/coupon.dto.ts b/src/modules/coupons/dto/coupon.dto.ts
+new file mode 100644
+index 0000000..8d9726c
+--- /dev/null
++++ b/src/modules/coupons/dto/coupon.dto.ts
+@@ -0,0 +1,43 @@
++import { Transform } from 'class-transformer';
++import { IsInt, Matches, Max, Min } from 'class-validator';
++import type { Coupon } from '../coupon.entity';
++
++export const COUPON_CODE = /^[A-Z0-9]{4,32}$/;
++
++const trim = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
++
++export class CreateCouponDto {
++  @Transform(trim)
++  @Matches(COUPON_CODE, { message: 'code must be 4-32 chars: A-Z or 0-9' })
++  code: string;
++
++  @IsInt()
++  @Min(1)
++  @Max(90)
++  percentOff: number;
++
++  @IsInt()
++  @Min(1)
++  @Max(1_000_000_000)
++  maxUses: number;
++}
++
++export class CouponResponseDto {
++  id: string;
++  code: string;
++  percentOff: number;
++  maxUses: number;
++  usedCount: number;
++  createdAt: string;
++
++  static from(c: Coupon): CouponResponseDto {
++    return {
++      id: c.id,
++      code: c.code,
++      percentOff: c.percentOff,
++      maxUses: c.maxUses,
++      usedCount: c.usedCount,
++      createdAt: c.createdAt.toISOString(),
++    };
++  }
++}
+diff --git a/src/modules/orders/dto/order.dto.ts b/src/modules/orders/dto/order.dto.ts
+index d25f73a..93075b5 100644
+--- a/src/modules/orders/dto/order.dto.ts
++++ b/src/modules/orders/dto/order.dto.ts
+@@ -1,5 +1,5 @@
+-import { Type } from 'class-transformer';
+-import { ArrayMaxSize, ArrayMinSize, IsInt, IsUUID, Max, Min, ValidateNested } from 'class-validator';
++import { Transform, Type } from 'class-transformer';
++import { ArrayMaxSize, ArrayMinSize, IsInt, IsOptional, IsString, IsUUID, Length, Max, Min, ValidateNested } from 'class-validator';
+ import type { Order } from '../order.entity';
+ 
+ export class OrderItemInputDto {
+@@ -18,12 +18,21 @@ export class CreateOrderDto {
+   @ArrayMinSize(1)
+   @ArrayMaxSize(50)
+   items: OrderItemInputDto[];
++
++  /** Unknown or used-up codes are a business rule error (422), not a validation error. */
++  @IsOptional()
++  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
++  @IsString()
++  @Length(1, 64)
++  couponCode?: string;
+ }
+ 
+ export class OrderResponseDto {
+   id: string;
+   status: string;
+   totalCents: number;
++  discountCents: number;
++  couponCode: string | null;
+   items: Array<{ productId: string; quantity: number; unitPriceCents: number }>;
+   createdAt: string;
+ 
+@@ -32,6 +41,8 @@ export class OrderResponseDto {
+       id: order.id,
+       status: order.status,
+       totalCents: order.totalCents,
++      discountCents: order.discountCents,
++      couponCode: order.couponCode,
+       items: (order.items ?? []).map((i) => ({ productId: i.productId, quantity: i.quantity, unitPriceCents: i.unitPriceCents })),
+       createdAt: order.createdAt.toISOString(),
+     };
+diff --git a/src/modules/orders/order.entity.ts b/src/modules/orders/order.entity.ts
+index b89f445..eedfe76 100644
+--- a/src/modules/orders/order.entity.ts
++++ b/src/modules/orders/order.entity.ts
+@@ -33,9 +33,17 @@ export class Order {
+   @Column({ type: 'enum', enum: OrderStatus, enumName: 'order_status', default: OrderStatus.Pending })
+   status: OrderStatus;
+ 
++  /** Total after the coupon discount. */
+   @Column({ type: 'integer' })
+   totalCents: number;
+ 
++  @Column({ type: 'integer', default: 0 })
++  discountCents: number;
++
++  /** Code of the coupon used for this order, if any. */
++  @Column({ type: 'varchar', length: 32, nullable: true })
++  couponCode: string | null;
++
+   @Column({ type: 'varchar', length: 128 })
+   idempotencyKey: string;
+ 
+diff --git a/src/modules/orders/orders.module.ts b/src/modules/orders/orders.module.ts
+index e4b36ff..b19e804 100644
+--- a/src/modules/orders/orders.module.ts
++++ b/src/modules/orders/orders.module.ts
+@@ -1,6 +1,7 @@
+ import { BullModule } from '@nestjs/bullmq';
+ import { Module } from '@nestjs/common';
+ import { TypeOrmModule } from '@nestjs/typeorm';
++import { CouponsModule } from '../coupons/coupons.module';
+ import { NotificationsModule } from '../notifications/notifications.module';
+ import { ProductsModule } from '../products/products.module';
+ import { Order, OrderItem } from './order.entity';
+@@ -14,6 +15,7 @@ import { OrdersService } from './orders.service';
+     TypeOrmModule.forFeature([Order, OrderItem]),
+     BullModule.registerQueue({ name: ORDERS_QUEUE }),
+     ProductsModule,
++    CouponsModule,
+     NotificationsModule,
+   ],
+   controllers: [OrdersController],
+diff --git a/src/modules/orders/orders.service.spec.ts b/src/modules/orders/orders.service.spec.ts
+new file mode 100644
+index 0000000..308e86b
+--- /dev/null
++++ b/src/modules/orders/orders.service.spec.ts
+@@ -0,0 +1,92 @@
++import type { Queue } from 'bullmq';
++import type { DataSource, EntityManager, Repository } from 'typeorm';
++import { BusinessRuleError } from '../../common/errors/domain.error';
++import type { CouponsService } from '../coupons/coupons.service';
++import type { Product } from '../products/product.entity';
++import type { ProductsService } from '../products/products.service';
++import type { CreateOrderDto } from './dto/order.dto';
++import type { Order } from './order.entity';
++import type { ConfirmOrderJobData } from './orders.queue';
++import { OrdersService } from './orders.service';
++
++const PRODUCT_ID = '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11';
++
++function product(overrides: Partial<Product> = {}): Product {
++  return {
++    id: PRODUCT_ID,
++    sku: 'MUG-1',
++    name: 'Mug',
++    priceCents: 999,
++    stock: 10,
++    isActive: true,
++    version: 1,
++    createdAt: new Date('2026-01-01T00:00:00Z'),
++    updatedAt: new Date('2026-01-01T00:00:00Z'),
++    ...overrides,
++  };
++}
++
++describe('OrdersService', () => {
++  let orders: jest.Mocked<Pick<Repository<Order>, 'findOne'>>;
++  let queue: jest.Mocked<Pick<Queue<ConfirmOrderJobData>, 'add'>>;
++  let products: jest.Mocked<Pick<ProductsService, 'invalidate'>>;
++  let coupons: jest.Mocked<Pick<CouponsService, 'redeem'>>;
++  let manager: EntityManager;
++  let service: OrdersService;
++
++  beforeEach(() => {
++    orders = { findOne: jest.fn().mockResolvedValue(null) };
++    queue = { add: jest.fn() } as never;
++    products = { invalidate: jest.fn() };
++    coupons = { redeem: jest.fn() };
++    manager = {
++      getRepository: () => ({ find: jest.fn().mockResolvedValue([product()]) }),
++      create: jest.fn((_entity: unknown, data: object) => ({ ...data })),
++      save: jest.fn((data: object) =>
++        Promise.resolve(Array.isArray(data) ? data : { id: 'order-1', createdAt: new Date('2026-01-02T00:00:00Z'), ...data }),
++      ),
++    } as unknown as EntityManager;
++    const dataSource = {
++      transaction: (work: (m: EntityManager) => Promise<unknown>) => work(manager),
++    } as unknown as DataSource;
++    service = new OrdersService(
++      dataSource,
++      orders as unknown as Repository<Order>,
++      queue as unknown as Queue<ConfirmOrderJobData>,
++      products as unknown as ProductsService,
++      coupons as unknown as CouponsService,
++    );
++  });
++
++  const dto = (couponCode?: string): CreateOrderDto => ({ items: [{ productId: PRODUCT_ID, quantity: 1 }], couponCode });
++
++  it('charges the full total without a coupon', async () => {
++    const result = await service.create('user-1', 'key-00000001', dto());
++
++    expect(result).toMatchObject({ totalCents: 999, discountCents: 0, couponCode: null });
++    expect(coupons.redeem).not.toHaveBeenCalled();
++  });
++
++  it('applies the coupon discount rounded down, inside the order transaction', async () => {
++    coupons.redeem.mockResolvedValue({ code: 'SAVE15', percentOff: 15 });
++
++    const result = await service.create('user-1', 'key-00000002', dto('SAVE15'));
++
++    expect(coupons.redeem).toHaveBeenCalledWith(manager, 'SAVE15');
++    expect(result).toMatchObject({ totalCents: 850, discountCents: 149, couponCode: 'SAVE15' });
++  });
++
++  it('does not create the order or its job when the coupon cannot be used', async () => {
++    coupons.redeem.mockRejectedValue(new BusinessRuleError('Coupon NOPE is not valid or has no uses left'));
++
++    await expect(service.create('user-1', 'key-00000003', dto('NOPE'))).rejects.toBeInstanceOf(BusinessRuleError);
++    expect(queue.add).not.toHaveBeenCalled();
++  });
++
++  it('does not redeem the coupon when stock is too low', async () => {
++    manager.getRepository = (() => ({ find: jest.fn().mockResolvedValue([product({ stock: 0 })]) })) as never;
++
++    await expect(service.create('user-1', 'key-00000004', dto('SAVE15'))).rejects.toBeInstanceOf(BusinessRuleError);
++    expect(coupons.redeem).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/orders/orders.service.ts b/src/modules/orders/orders.service.ts
+index fb84d5d..6596aab 100644
+--- a/src/modules/orders/orders.service.ts
++++ b/src/modules/orders/orders.service.ts
+@@ -7,6 +7,7 @@ import { isUniqueViolation } from '../../common/errors/db-errors';
+ import { BusinessRuleError, NotFoundError } from '../../common/errors/domain.error';
+ import { paginate, type Paginated, PaginationQueryDto } from '../../common/pagination/pagination.dto';
+ import { Product } from '../products/product.entity';
++import { CouponsService, discountCents } from '../coupons/coupons.service';
+ import { ProductsService } from '../products/products.service';
+ import { CreateOrderDto, OrderResponseDto } from './dto/order.dto';
+ import { Order, OrderItem, OrderStatus } from './order.entity';
+@@ -21,11 +22,13 @@ export class OrdersService {
+     @InjectRepository(Order) private readonly orders: Repository<Order>,
+     @InjectQueue(ORDERS_QUEUE) private readonly queue: Queue<ConfirmOrderJobData>,
+     private readonly products: ProductsService,
++    private readonly coupons: CouponsService,
+   ) {}
+ 
+   /**
+    * Creates an order in one transaction:
+-   * lock products (fixed order to avoid deadlocks) -> check stock -> decrement -> insert.
++   * lock products (fixed order to avoid deadlocks) -> check stock -> decrement ->
++   * redeem coupon (if any) -> insert. A failure anywhere rolls back the coupon use too.
+    * The same Idempotency-Key from the same user returns the first order.
+    */
+   async create(userId: string, idempotencyKey: string, dto: CreateOrderDto): Promise<OrderResponseDto> {
+@@ -62,7 +65,25 @@ export class OrdersService {
+         }
+         await manager.save(products);
+ 
+-        return manager.save(manager.create(Order, { userId, idempotencyKey, totalCents, items, status: OrderStatus.Pending }));
++        let discount = 0;
++        let couponCode: string | null = null;
++        if (dto.couponCode !== undefined) {
++          const coupon = await this.coupons.redeem(manager, dto.couponCode);
++          discount = discountCents(totalCents, coupon.percentOff);
++          couponCode = coupon.code;
++        }
++
++        return manager.save(
++          manager.create(Order, {
++            userId,
++            idempotencyKey,
++            totalCents: totalCents - discount,
++            discountCents: discount,
++            couponCode,
++            items,
++            status: OrderStatus.Pending,
++          }),
++        );
+       });
+     } catch (err) {
+       // Two requests with the same key raced: return the winner.
+diff --git a/test/coupons.e2e-spec.ts b/test/coupons.e2e-spec.ts
+new file mode 100644
+index 0000000..0e5a13a
+--- /dev/null
++++ b/test/coupons.e2e-spec.ts
+@@ -0,0 +1,188 @@
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface ProductBody {
++  id: string;
++  stock: number;
++}
++
++describe('Coupons (e2e)', () => {
++  let ctx: TestContext;
++  let adminToken: string;
++  let customerToken: string;
++  let keySeq = 0;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    adminToken = await ctx.login('admin@example.com', Role.Admin);
++    customerToken = await ctx.login('jane@example.com');
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const createProduct = async (sku: string, stock = 100, priceCents = 999): Promise<ProductBody> => {
++    const res = await ctx
++      .http()
++      .post('/products')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ sku, name: `Product ${sku}`, priceCents, stock })
++      .expect(201);
++    return res.body as ProductBody;
++  };
++
++  const postCoupon = (body: object, token = adminToken) =>
++    ctx.http().post('/coupons').set('Authorization', `Bearer ${token}`).send(body);
++
++  const order = (productId: string, couponCode?: string, quantity = 1) =>
++    ctx
++      .http()
++      .post('/orders')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .set('Idempotency-Key', `coupon-order-${++keySeq}`)
++      .send({ items: [{ productId, quantity }], ...(couponCode === undefined ? {} : { couponCode }) });
++
++  const usedCount = async (code: string): Promise<number> => {
++    const rows: Array<{ used_count: number }> = await ctx.dataSource.query(`SELECT used_count FROM coupons WHERE code = $1`, [code]);
++    return rows[0].used_count;
++  };
++
++  describe('POST /coupons', () => {
++    it('creates a coupon for an admin', async () => {
++      const res = await postCoupon({ code: 'WELCOME10', percentOff: 10, maxUses: 100 }).expect(201);
++
++      expect(res.body).toMatchObject({ code: 'WELCOME10', percentOff: 10, maxUses: 100, usedCount: 0 });
++      expect(res.body.id).toEqual(expect.any(String));
++    });
++
++    it('returns 409 for a duplicate code', async () => {
++      await postCoupon({ code: 'TWICE', percentOff: 5, maxUses: 1 }).expect(201);
++
++      const res = await postCoupon({ code: 'TWICE', percentOff: 20, maxUses: 3 }).expect(409);
++
++      expect(res.body).toMatchObject({ statusCode: 409, code: 'CONFLICT' });
++    });
++
++    it('rejects customers with 403', async () => {
++      const res = await postCoupon({ code: 'NOPE1', percentOff: 10, maxUses: 1 }, customerToken).expect(403);
++      expect(res.body.statusCode).toBe(403);
++    });
++
++    it('requires a token', async () => {
++      const res = await ctx.http().post('/coupons').send({ code: 'NOPE2', percentOff: 10, maxUses: 1 }).expect(401);
++      expect(res.body.code).toBe('UNAUTHORIZED');
++    });
++
++    it.each([
++      ['a lowercase code', { code: 'lower1', percentOff: 10, maxUses: 1 }],
++      ['a too short code', { code: 'ABC', percentOff: 10, maxUses: 1 }],
++      ['a too long code', { code: 'A'.repeat(33), percentOff: 10, maxUses: 1 }],
++      ['a code with symbols', { code: 'SAVE-10', percentOff: 10, maxUses: 1 }],
++      ['percentOff 0', { code: 'BAD1', percentOff: 0, maxUses: 1 }],
++      ['percentOff 91', { code: 'BAD2', percentOff: 91, maxUses: 1 }],
++      ['a fractional percentOff', { code: 'BAD3', percentOff: 10.5, maxUses: 1 }],
++      ['maxUses 0', { code: 'BAD4', percentOff: 10, maxUses: 0 }],
++      ['a missing field', { code: 'BAD5', percentOff: 10 }],
++      ['an unknown field', { code: 'BAD6', percentOff: 10, maxUses: 1, usedCount: 5 }],
++    ])('rejects %s with 400', async (_name, body) => {
++      const res = await postCoupon(body).expect(400);
++      expect(res.body.code).toBe('VALIDATION_FAILED');
++    });
++  });
++
++  describe('POST /orders with couponCode', () => {
++    it('applies the discount, rounded down', async () => {
++      const product = await createProduct('COUPON-MUG-1', 10, 999);
++      await postCoupon({ code: 'SAVE15', percentOff: 15, maxUses: 5 }).expect(201);
++
++      const res = await order(product.id, 'SAVE15', 2).expect(201);
++
++      // 2 x 999 = 1998; floor(1998 * 15 / 100) = 299
++      expect(res.body).toMatchObject({ totalCents: 1699, discountCents: 299, couponCode: 'SAVE15' });
++      expect(await usedCount('SAVE15')).toBe(1);
++    });
++
++    it('charges the full price without a coupon', async () => {
++      const product = await createProduct('COUPON-MUG-2', 10, 999);
++
++      const res = await order(product.id).expect(201);
++
++      expect(res.body).toMatchObject({ totalCents: 999, discountCents: 0, couponCode: null });
++    });
++
++    it('returns 422 for an unknown coupon and does not take stock', async () => {
++      const product = await createProduct('COUPON-MUG-3', 10);
++
++      const res = await order(product.id, 'DOESNOTEXIST').expect(422);
++
++      expect(res.body).toMatchObject({ statusCode: 422, code: 'BUSINESS_RULE_VIOLATION' });
++      const after = await ctx.http().get(`/products/${product.id}`).expect(200);
++      expect(after.body.stock).toBe(10);
++    });
++
++    it('returns 422 when the coupon has no uses left', async () => {
++      const product = await createProduct('COUPON-MUG-4', 10);
++      await postCoupon({ code: 'ONCE', percentOff: 50, maxUses: 1 }).expect(201);
++      await order(product.id, 'ONCE').expect(201);
++
++      const res = await order(product.id, 'ONCE').expect(422);
++
++      expect(res.body.code).toBe('BUSINESS_RULE_VIOLATION');
++      expect(await usedCount('ONCE')).toBe(1);
++    });
++
++    it('does not use up the coupon when the order fails', async () => {
++      const product = await createProduct('COUPON-MUG-5', 1);
++      await postCoupon({ code: 'KEEPME', percentOff: 10, maxUses: 1 }).expect(201);
++
++      await order(product.id, 'KEEPME', 2).expect(422);
++
++      expect(await usedCount('KEEPME')).toBe(0);
++    });
++
++    it('returns the same order for a retried request without using the coupon twice', async () => {
++      const product = await createProduct('COUPON-MUG-6', 10, 1000);
++      await postCoupon({ code: 'RETRY', percentOff: 10, maxUses: 5 }).expect(201);
++      const send = () =>
++        ctx
++          .http()
++          .post('/orders')
++          .set('Authorization', `Bearer ${customerToken}`)
++          .set('Idempotency-Key', 'coupon-retry-0001')
++          .send({ items: [{ productId: product.id, quantity: 1 }], couponCode: 'RETRY' });
++
++      const first = await send().expect(201);
++      const second = await send().expect(201);
++
++      expect(second.body.id).toBe(first.body.id);
++      expect(second.body.totalCents).toBe(900);
++      expect(await usedCount('RETRY')).toBe(1);
++    });
++
++    it('never uses a coupon more than maxUses times under parallel requests', async () => {
++      const product = await createProduct('COUPON-MUG-7', 100, 1000);
++      await postCoupon({ code: 'RACE3', percentOff: 20, maxUses: 3 }).expect(201);
++
++      const results = await Promise.all(Array.from({ length: 12 }, () => order(product.id, 'RACE3')));
++
++      const statuses = results.map((r) => r.status).sort();
++      expect(statuses.filter((s) => s === 201)).toHaveLength(3);
++      expect(statuses.filter((s) => s === 422)).toHaveLength(9);
++      expect(await usedCount('RACE3')).toBe(3);
++      const after = await ctx.http().get(`/products/${product.id}`).expect(200);
++      expect(after.body.stock).toBe(97);
++    });
++
++    it('rejects a non-string couponCode with 400', async () => {
++      const product = await createProduct('COUPON-MUG-8', 10);
++      await ctx
++        .http()
++        .post('/orders')
++        .set('Authorization', `Bearer ${customerToken}`)
++        .set('Idempotency-Key', 'coupon-bad-type-1')
++        .send({ items: [{ productId: product.id, quantity: 1 }], couponCode: 123 })
++        .expect(400);
++    });
++  });
++});

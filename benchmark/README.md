@@ -57,9 +57,28 @@ Results go to `benchmark/results/<timestamp>/results.md` (plus one JSON file per
 The app copies the agent edits live in `$TMPDIR`, outside this repo, so the baseline agent
 cannot read the skills by accident.
 
+## Results (December 2026)
+
+[results/20261206-subagents/results.md](results/20261206-subagents/results.md) has the full table and per-task numbers.
+The same folder has each run's score JSON, the agent's usage, the code diff it produced,
+and example prompts for both modes.
+
+How this run was done:
+
+- The Claude Code CLI was not logged in on the benchmark machine, so `run.sh` could not start
+  it. Each run was a separate Claude Code agent (same model and settings for all 20 runs),
+  given the same prompt that `run.sh` builds, and working in its own copy of the app
+  with its own PostgreSQL database and Redis instance.
+- In `skills` mode, the prompt also listed the installed skills with their descriptions and
+  said to read a matching SKILL.md first. This mirrors how Claude Code shows installed skills
+  to the model. The baseline prompt had no skills section.
+- Scoring was done afterwards with `score.mjs` and `report.mjs`, exactly as `run.sh` does.
+- "Review issues" counts include 2–3 files of the starting app that already had no unit test.
+- No run was repeated or removed.
+
 ## Limits
 
-- Agents are not deterministic. Use `RUNS=3` or more before drawing conclusions.
+- Agents are not deterministic. The December 2026 run used 1 run per task and mode; use `RUNS=3` or more before drawing strong conclusions.
 - The example app already shows good patterns, so the baseline is a strong one. The skills
   must add value on top of a clean codebase, not only on top of a messy one.
 - The hidden tests check behavior, not code style. Style and structure show up in lint and

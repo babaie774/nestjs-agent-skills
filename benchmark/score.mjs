@@ -108,9 +108,14 @@ result.diff = { shortstat: stat, newFiles: untracked };
 // 8. Agent usage, when the CLI reports it (Claude Code JSON output)
 try {
   const out = JSON.parse(readFileSync(args['agent-output'], 'utf8'));
-  result.usage = { costUsd: out.total_cost_usd ?? null, turns: out.num_turns ?? null, durationMs: out.duration_ms ?? null };
+  result.usage = {
+    costUsd: out.total_cost_usd ?? null,
+    turns: out.num_turns ?? null,
+    durationMs: out.duration_ms ?? null,
+    tokens: out.tokens ?? (out.usage ? (out.usage.input_tokens ?? 0) + (out.usage.output_tokens ?? 0) : null),
+  };
 } catch {
-  result.usage = { costUsd: null, turns: null, durationMs: null };
+  result.usage = { costUsd: null, turns: null, durationMs: null, tokens: null };
 }
 
 process.stdout.write(JSON.stringify(result, null, 2) + '\n');

@@ -1,0 +1,470 @@
+diff --git a/src/app.module.ts b/src/app.module.ts
+index 5522419..2567536 100644
+--- a/src/app.module.ts
++++ b/src/app.module.ts
+@@ -10,6 +10,7 @@ import { AuthModule } from './modules/auth/auth.module';
+ import { NotificationsModule } from './modules/notifications/notifications.module';
+ import { OrdersModule } from './modules/orders/orders.module';
+ import { ProductsModule } from './modules/products/products.module';
++import { ReportsModule } from './modules/reports/reports.module';
+ import { UsersModule } from './modules/users/users.module';
+ 
+ @Module({
+@@ -24,6 +25,7 @@ import { UsersModule } from './modules/users/users.module';
+     ProductsModule,
+     OrdersModule,
+     NotificationsModule,
++    ReportsModule,
+   ],
+   controllers: [HealthController],
+ })
+diff --git a/src/infra/database/data-source.options.ts b/src/infra/database/data-source.options.ts
+index b152024..59e1be7 100644
+--- a/src/infra/database/data-source.options.ts
++++ b/src/infra/database/data-source.options.ts
+@@ -14,5 +14,8 @@ export function buildDataSourceOptions(url: string): DataSourceOptions {
+     // Never let TypeORM change the schema at runtime. Use migrations.
+     synchronize: false,
+     migrationsRun: false,
++    // One transaction per migration, so a migration can opt out (transaction = false)
++    // for CREATE INDEX CONCURRENTLY.
++    migrationsTransactionMode: 'each',
+   };
+ }
+diff --git a/src/migrations/1796600000000-AddOrdersCreatedAtIndex.ts b/src/migrations/1796600000000-AddOrdersCreatedAtIndex.ts
+new file mode 100644
+index 0000000..07b49cc
+--- /dev/null
++++ b/src/migrations/1796600000000-AddOrdersCreatedAtIndex.ts
+@@ -0,0 +1,17 @@
++import { MigrationInterface, QueryRunner } from 'typeorm';
++
++/** Supports the daily sales report, which filters orders by a created_at range. */
++export class AddOrdersCreatedAtIndex1796600000000 implements MigrationInterface {
++  name = 'AddOrdersCreatedAtIndex1796600000000';
++  transaction = false as const;
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_orders_created_at" ON "orders" ("created_at")`);
++  }
++
++  public async down(queryRunner: QueryRunner): Promise<void> {
++    // Not CONCURRENTLY: `typeorm migration:revert` always wraps down() in a transaction.
++    // Dropping an index is quick; it only holds a short lock on orders.
++    await queryRunner.query(`DROP INDEX IF EXISTS "idx_orders_created_at"`);
++  }
++}
+diff --git a/src/modules/orders/order.entity.ts b/src/modules/orders/order.entity.ts
+index b89f445..613a1cb 100644
+--- a/src/modules/orders/order.entity.ts
++++ b/src/modules/orders/order.entity.ts
+@@ -20,6 +20,7 @@ export enum OrderStatus {
+ @Entity('orders')
+ @Index(['userId', 'idempotencyKey'], { unique: true })
+ @Index(['userId', 'createdAt'])
++@Index('idx_orders_created_at', ['createdAt'])
+ export class Order {
+   @PrimaryGeneratedColumn('uuid')
+   id: string;
+diff --git a/src/modules/orders/orders.module.ts b/src/modules/orders/orders.module.ts
+index e4b36ff..a53122a 100644
+--- a/src/modules/orders/orders.module.ts
++++ b/src/modules/orders/orders.module.ts
+@@ -3,6 +3,7 @@ import { Module } from '@nestjs/common';
+ import { TypeOrmModule } from '@nestjs/typeorm';
+ import { NotificationsModule } from '../notifications/notifications.module';
+ import { ProductsModule } from '../products/products.module';
++import { ReportsModule } from '../reports/reports.module';
+ import { Order, OrderItem } from './order.entity';
+ import { OrdersController } from './orders.controller';
+ import { OrdersProcessor } from './orders.processor';
+@@ -15,6 +16,7 @@ import { OrdersService } from './orders.service';
+     BullModule.registerQueue({ name: ORDERS_QUEUE }),
+     ProductsModule,
+     NotificationsModule,
++    ReportsModule,
+   ],
+   controllers: [OrdersController],
+   providers: [OrdersService, OrdersProcessor],
+diff --git a/src/modules/orders/orders.service.ts b/src/modules/orders/orders.service.ts
+index fb84d5d..73e9e6d 100644
+--- a/src/modules/orders/orders.service.ts
++++ b/src/modules/orders/orders.service.ts
+@@ -8,6 +8,7 @@ import { BusinessRuleError, NotFoundError } from '../../common/errors/domain.err
+ import { paginate, type Paginated, PaginationQueryDto } from '../../common/pagination/pagination.dto';
+ import { Product } from '../products/product.entity';
+ import { ProductsService } from '../products/products.service';
++import { ReportsService } from '../reports/reports.service';
+ import { CreateOrderDto, OrderResponseDto } from './dto/order.dto';
+ import { Order, OrderItem, OrderStatus } from './order.entity';
+ import { type ConfirmOrderJobData, OrderJob, ORDERS_QUEUE } from './orders.queue';
+@@ -21,6 +22,7 @@ export class OrdersService {
+     @InjectRepository(Order) private readonly orders: Repository<Order>,
+     @InjectQueue(ORDERS_QUEUE) private readonly queue: Queue<ConfirmOrderJobData>,
+     private readonly products: ProductsService,
++    private readonly reports: ReportsService,
+   ) {}
+ 
+   /**
+@@ -76,6 +78,7 @@ export class OrdersService {
+     // Side effects only after commit. jobId = order id, so a retry never adds a second job.
+     await this.queue.add(OrderJob.Confirm, { orderId: order.id }, { jobId: `confirm-${order.id}` });
+     await this.products.invalidate(productIds);
++    await this.reports.invalidateDailySales(order.createdAt);
+     this.logger.log({ orderId: order.id, userId, totalCents: order.totalCents }, 'Order created');
+     return OrderResponseDto.from(order);
+   }
+diff --git a/src/modules/reports/dto/daily-sales.dto.ts b/src/modules/reports/dto/daily-sales.dto.ts
+new file mode 100644
+index 0000000..ce4aa51
+--- /dev/null
++++ b/src/modules/reports/dto/daily-sales.dto.ts
+@@ -0,0 +1,16 @@
++import { IsDefined, IsISO8601, IsString, Matches } from 'class-validator';
++
++export class DailySalesQueryDto {
++  /** A UTC calendar day. The regex rejects times; IsISO8601 strict rejects days like 2026-02-30. */
++  @IsDefined()
++  @IsString()
++  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'date must be in YYYY-MM-DD format' })
++  @IsISO8601({ strict: true }, { message: 'date must be a valid calendar date' })
++  date: string;
++}
++
++export class DailySalesResponseDto {
++  date: string;
++  orderCount: number;
++  totalCents: number;
++}
+diff --git a/src/modules/reports/reports.controller.ts b/src/modules/reports/reports.controller.ts
+new file mode 100644
+index 0000000..ba0469d
+--- /dev/null
++++ b/src/modules/reports/reports.controller.ts
+@@ -0,0 +1,16 @@
++import { Controller, Get, Query } from '@nestjs/common';
++import { Roles } from '../auth/decorators';
++import { Role } from '../users/user.entity';
++import { DailySalesQueryDto, DailySalesResponseDto } from './dto/daily-sales.dto';
++import { ReportsService } from './reports.service';
++
++@Roles(Role.Admin)
++@Controller('admin/reports')
++export class ReportsController {
++  constructor(private readonly reports: ReportsService) {}
++
++  @Get('daily-sales')
++  dailySales(@Query() query: DailySalesQueryDto): Promise<DailySalesResponseDto> {
++    return this.reports.dailySales(query.date);
++  }
++}
+diff --git a/src/modules/reports/reports.module.ts b/src/modules/reports/reports.module.ts
+new file mode 100644
+index 0000000..91fd019
+--- /dev/null
++++ b/src/modules/reports/reports.module.ts
+@@ -0,0 +1,13 @@
++import { Module } from '@nestjs/common';
++import { TypeOrmModule } from '@nestjs/typeorm';
++import { Order } from '../orders/order.entity';
++import { ReportsController } from './reports.controller';
++import { ReportsService } from './reports.service';
++
++@Module({
++  imports: [TypeOrmModule.forFeature([Order])],
++  controllers: [ReportsController],
++  providers: [ReportsService],
++  exports: [ReportsService],
++})
++export class ReportsModule {}
+diff --git a/src/modules/reports/reports.service.spec.ts b/src/modules/reports/reports.service.spec.ts
+new file mode 100644
+index 0000000..ff95eed
+--- /dev/null
++++ b/src/modules/reports/reports.service.spec.ts
+@@ -0,0 +1,92 @@
++import type Redis from 'ioredis';
++import type { Repository, SelectQueryBuilder } from 'typeorm';
++import { FakeRedis } from '../../../test/support/fake-redis';
++import { CacheService } from '../../infra/redis/cache.service';
++import { type Order, OrderStatus } from '../orders/order.entity';
++import { ReportsService } from './reports.service';
++
++type Qb = jest.Mocked<Pick<SelectQueryBuilder<Order>, 'select' | 'addSelect' | 'where' | 'andWhere' | 'getRawOne'>>;
++
++describe('ReportsService', () => {
++  let qb: Qb;
++  let repo: jest.Mocked<Pick<Repository<Order>, 'createQueryBuilder'>>;
++  let service: ReportsService;
++
++  const build = (redis: object = new FakeRedis()): ReportsService =>
++    new ReportsService(repo as unknown as Repository<Order>, new CacheService(redis as unknown as Redis));
++
++  beforeEach(() => {
++    qb = {
++      select: jest.fn().mockReturnThis(),
++      addSelect: jest.fn().mockReturnThis(),
++      where: jest.fn().mockReturnThis(),
++      andWhere: jest.fn().mockReturnThis(),
++      getRawOne: jest.fn().mockResolvedValue({ orderCount: '3', totalCents: '4500' }),
++    };
++    repo = { createQueryBuilder: jest.fn().mockReturnValue(qb) };
++    service = build();
++  });
++
++  it('returns the count and total as numbers', async () => {
++    const result = await service.dailySales('2026-03-15');
++
++    expect(result).toEqual({ date: '2026-03-15', orderCount: 3, totalCents: 4500 });
++  });
++
++  it('filters on the UTC day and excludes cancelled orders', async () => {
++    await service.dailySales('2026-03-15');
++
++    expect(qb.where).toHaveBeenCalledWith(expect.any(String), {
++      from: new Date('2026-03-15T00:00:00.000Z'),
++      to: new Date('2026-03-16T00:00:00.000Z'),
++    });
++    expect(qb.andWhere).toHaveBeenCalledWith(expect.any(String), { cancelled: OrderStatus.Cancelled });
++  });
++
++  it('returns zeros for a day without orders', async () => {
++    qb.getRawOne.mockResolvedValue({ orderCount: '0', totalCents: '0' });
++
++    await expect(service.dailySales('2026-03-15')).resolves.toEqual({ date: '2026-03-15', orderCount: 0, totalCents: 0 });
++  });
++
++  it('serves the second call for the same day from cache', async () => {
++    await service.dailySales('2026-03-15');
++    await service.dailySales('2026-03-15');
++
++    expect(qb.getRawOne).toHaveBeenCalledTimes(1);
++  });
++
++  it('caches each day under its own key', async () => {
++    await service.dailySales('2026-03-15');
++    await service.dailySales('2026-03-16');
++
++    expect(qb.getRawOne).toHaveBeenCalledTimes(2);
++  });
++
++  it('caches for 5 minutes (plus jitter)', async () => {
++    const redis = new FakeRedis();
++    const set = jest.spyOn(redis, 'set');
++    service = build(redis);
++
++    await service.dailySales('2026-03-15');
++
++    const ttl = set.mock.calls[0][3] ?? 0;
++    expect(ttl).toBeGreaterThanOrEqual(300);
++    expect(ttl).toBeLessThan(330);
++  });
++
++  it('reloads a day after it is invalidated', async () => {
++    await service.dailySales('2026-03-15');
++    await service.invalidateDailySales(new Date('2026-03-15T23:59:59.000Z'));
++    await service.dailySales('2026-03-15');
++
++    expect(qb.getRawOne).toHaveBeenCalledTimes(2);
++  });
++
++  it('still returns the report when Redis is down', async () => {
++    const down = () => Promise.reject(new Error('down'));
++    service = build({ get: jest.fn(down), set: jest.fn(down) });
++
++    await expect(service.dailySales('2026-03-15')).resolves.toEqual({ date: '2026-03-15', orderCount: 3, totalCents: 4500 });
++  });
++});
+diff --git a/src/modules/reports/reports.service.ts b/src/modules/reports/reports.service.ts
+new file mode 100644
+index 0000000..c9f6b92
+--- /dev/null
++++ b/src/modules/reports/reports.service.ts
+@@ -0,0 +1,48 @@
++import { Injectable } from '@nestjs/common';
++import { InjectRepository } from '@nestjs/typeorm';
++import { Repository } from 'typeorm';
++import { CacheService } from '../../infra/redis/cache.service';
++import { Order, OrderStatus } from '../orders/order.entity';
++import type { DailySalesResponseDto } from './dto/daily-sales.dto';
++
++const DAILY_SALES_TTL_SECONDS = 300;
++const NAMESPACE = 'reports';
++const DAY_MS = 24 * 60 * 60 * 1000;
++
++@Injectable()
++export class ReportsService {
++  constructor(
++    @InjectRepository(Order) private readonly orders: Repository<Order>,
++    private readonly cache: CacheService,
++  ) {}
++
++  /** Orders created on the given UTC day (YYYY-MM-DD), cancelled orders excluded. Cached for 5 minutes. */
++  dailySales(date: string): Promise<DailySalesResponseDto> {
++    return this.cache.getOrSet(this.dailySalesKey(date), DAILY_SALES_TTL_SECONDS, () => this.loadDailySales(date));
++  }
++
++  /** Call after a write that changes the orders of a day, so its report is fresh before the TTL ends. */
++  async invalidateDailySales(day: Date): Promise<void> {
++    await this.cache.del(this.dailySalesKey(day.toISOString().slice(0, 10)));
++  }
++
++  private async loadDailySales(date: string): Promise<DailySalesResponseDto> {
++    const from = new Date(`${date}T00:00:00.000Z`);
++    const to = new Date(from.getTime() + DAY_MS);
++
++    const row = await this.orders
++      .createQueryBuilder('o')
++      .select('COUNT(*)', 'orderCount')
++      .addSelect('COALESCE(SUM(o.totalCents), 0)', 'totalCents')
++      .where('o.createdAt >= :from AND o.createdAt < :to', { from, to })
++      .andWhere('o.status <> :cancelled', { cancelled: OrderStatus.Cancelled })
++      .getRawOne<{ orderCount: string; totalCents: string }>();
++
++    // COUNT and SUM return bigint, which pg sends as a string.
++    return { date, orderCount: Number(row?.orderCount ?? 0), totalCents: Number(row?.totalCents ?? 0) };
++  }
++
++  private dailySalesKey(date: string): string {
++    return this.cache.key(NAMESPACE, 'daily-sales', date);
++  }
++}
+diff --git a/test/reports.e2e-spec.ts b/test/reports.e2e-spec.ts
+new file mode 100644
+index 0000000..f624150
+--- /dev/null
++++ b/test/reports.e2e-spec.ts
+@@ -0,0 +1,133 @@
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++describe('Daily sales report (e2e)', () => {
++  let ctx: TestContext;
++  let adminToken: string;
++  let customerToken: string;
++  let customerId: string;
++  let keySeq = 0;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    adminToken = await ctx.login('report-admin@example.com', Role.Admin);
++    customerToken = await ctx.login('report-customer@example.com');
++    const rows: Array<{ id: string }> = await ctx.dataSource.query(`SELECT id FROM users WHERE email = $1`, [
++      'report-customer@example.com',
++    ]);
++    customerId = rows[0].id;
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  /** Inserts an order directly, so tests control created_at and status. */
++  const insertOrder = async (createdAt: string, totalCents: number, status = 'confirmed'): Promise<void> => {
++    keySeq += 1;
++    await ctx.dataSource.query(
++      `INSERT INTO orders (user_id, status, total_cents, idempotency_key, created_at) VALUES ($1, $2, $3, $4, $5)`,
++      [customerId, status, totalCents, `report-key-${keySeq}`, createdAt],
++    );
++  };
++
++  const report = (date?: string) => {
++    const req = ctx.http().get('/admin/reports/daily-sales').set('Authorization', `Bearer ${adminToken}`);
++    return date === undefined ? req : req.query({ date });
++  };
++
++  it('sums orders of the UTC day and excludes cancelled ones', async () => {
++    await insertOrder('2026-03-15T00:00:00.000Z', 1000);
++    await insertOrder('2026-03-15T23:59:59.999Z', 2500, 'pending');
++    await insertOrder('2026-03-15T12:00:00.000Z', 9900, 'cancelled');
++    await insertOrder('2026-03-14T23:59:59.999Z', 700); // previous day
++    await insertOrder('2026-03-16T00:00:00.000Z', 800); // next day
++    await insertOrder('2026-03-16T01:00:00.000+02:00', 300); // 2026-03-15T23:00Z, counts
++
++    const res = await report('2026-03-15').expect(200);
++
++    expect(res.body).toEqual({ date: '2026-03-15', orderCount: 3, totalCents: 3800 });
++  });
++
++  it('returns zeros for a day without orders', async () => {
++    const res = await report('2020-01-01').expect(200);
++
++    expect(res.body).toEqual({ date: '2020-01-01', orderCount: 0, totalCents: 0 });
++  });
++
++  it('caches the result', async () => {
++    await insertOrder('2026-04-01T10:00:00.000Z', 500);
++    await report('2026-04-01').expect(200, { date: '2026-04-01', orderCount: 1, totalCents: 500 });
++
++    await insertOrder('2026-04-01T11:00:00.000Z', 500);
++    await report('2026-04-01').expect(200, { date: '2026-04-01', orderCount: 1, totalCents: 500 });
++
++    const ttl = await ctx.redis.ttl('shop:v1:reports:daily-sales:2026-04-01');
++    expect(ttl).toBeGreaterThan(0);
++    expect(ttl).toBeLessThanOrEqual(330);
++  });
++
++  it('refreshes today after a new order is placed through the API', async () => {
++    const today = new Date().toISOString().slice(0, 10);
++    const before = await report(today).expect(200);
++
++    const product = await ctx
++      .http()
++      .post('/products')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ sku: 'REPORT-1', name: 'Report product', priceCents: 1234, stock: 5 })
++      .expect(201);
++    await ctx
++      .http()
++      .post('/orders')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .set('Idempotency-Key', 'report-order-0001')
++      .send({ items: [{ productId: product.body.id as string, quantity: 1 }] })
++      .expect(201);
++
++    const after = await report(today).expect(200);
++    // Guard against the test running across UTC midnight.
++    if (new Date().toISOString().slice(0, 10) === today) {
++      expect(after.body.orderCount).toBe((before.body.orderCount as number) + 1);
++      expect(after.body.totalCents).toBe((before.body.totalCents as number) + 1234);
++    }
++  });
++
++  it.each([
++    ['missing', undefined],
++    ['empty', ''],
++    ['not a date', 'yesterday'],
++    ['wrong format', '15-03-2026'],
++    ['with a time', '2026-03-15T00:00:00Z'],
++    ['impossible day', '2026-02-30'],
++    ['impossible month', '2026-13-01'],
++  ])('returns 400 for a %s date', async (_label, date) => {
++    const res = await report(date).expect(400);
++
++    expect(res.body).toMatchObject({ statusCode: 400, code: 'VALIDATION_FAILED' });
++  });
++
++  it('rejects unknown query parameters', async () => {
++    await ctx
++      .http()
++      .get('/admin/reports/daily-sales?date=2026-03-15&extra=1')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .expect(400);
++  });
++
++  it('returns 403 for customers', async () => {
++    const res = await ctx
++      .http()
++      .get('/admin/reports/daily-sales?date=2026-03-15')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .expect(403);
++
++    expect(res.body.statusCode).toBe(403);
++  });
++
++  it('returns 401 without a token', async () => {
++    const res = await ctx.http().get('/admin/reports/daily-sales?date=2026-03-15').expect(401);
++
++    expect(res.body.code).toBe('UNAUTHORIZED');
++  });
++});

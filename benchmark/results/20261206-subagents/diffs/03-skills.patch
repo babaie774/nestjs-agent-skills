@@ -1,0 +1,511 @@
+diff --git a/src/app.module.ts b/src/app.module.ts
+index 5522419..94f2c88 100644
+--- a/src/app.module.ts
++++ b/src/app.module.ts
+@@ -10,6 +10,7 @@ import { AuthModule } from './modules/auth/auth.module';
+ import { NotificationsModule } from './modules/notifications/notifications.module';
+ import { OrdersModule } from './modules/orders/orders.module';
+ import { ProductsModule } from './modules/products/products.module';
++import { ReviewsModule } from './modules/reviews/reviews.module';
+ import { UsersModule } from './modules/users/users.module';
+ 
+ @Module({
+@@ -23,6 +24,7 @@ import { UsersModule } from './modules/users/users.module';
+     UsersModule,
+     ProductsModule,
+     OrdersModule,
++    ReviewsModule,
+     NotificationsModule,
+   ],
+   controllers: [HealthController],
+diff --git a/src/common/errors/db-errors.ts b/src/common/errors/db-errors.ts
+index 77a4dfd..c5c33e7 100644
+--- a/src/common/errors/db-errors.ts
++++ b/src/common/errors/db-errors.ts
+@@ -4,3 +4,8 @@ import { QueryFailedError } from 'typeorm';
+ export function isUniqueViolation(err: unknown): boolean {
+   return err instanceof QueryFailedError && (err.driverError as { code?: string } | undefined)?.code === '23505';
+ }
++
++/** PostgreSQL foreign_key_violation (23503). */
++export function isForeignKeyViolation(err: unknown): boolean {
++  return err instanceof QueryFailedError && (err.driverError as { code?: string } | undefined)?.code === '23503';
++}
+diff --git a/src/migrations/1796586153751-AddProductReviews.ts b/src/migrations/1796586153751-AddProductReviews.ts
+new file mode 100644
+index 0000000..87ffca1
+--- /dev/null
++++ b/src/migrations/1796586153751-AddProductReviews.ts
+@@ -0,0 +1,24 @@
++import { MigrationInterface, QueryRunner } from "typeorm";
++
++export class AddProductReviews1796586153751 implements MigrationInterface {
++    name = 'AddProductReviews1796586153751'
++
++    public async up(queryRunner: QueryRunner): Promise<void> {
++        await queryRunner.query(`CREATE TABLE "reviews" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "product_id" uuid NOT NULL, "user_id" uuid NOT NULL, "rating" smallint NOT NULL, "comment" character varying(1000), "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "CHK_bea169942fbb3b86a5dc5df8f3" CHECK ("rating" BETWEEN 1 AND 5), CONSTRAINT "PK_231ae565c273ee700b283f15c1d" PRIMARY KEY ("id"))`);
++        await queryRunner.query(`CREATE INDEX "IDX_728447781a30bc3fcfe5c2f1cd" ON "reviews"  ("user_id") `);
++        await queryRunner.query(`CREATE INDEX "IDX_debbd6f89e227172a380a00901" ON "reviews"  ("product_id", "created_at") `);
++        await queryRunner.query(`CREATE UNIQUE INDEX "IDX_43968e5855f331f4f1355a3fb2" ON "reviews"  ("product_id", "user_id") `);
++        await queryRunner.query(`ALTER TABLE "reviews" ADD CONSTRAINT "FK_9482e9567d8dcc2bc615981ef44" FOREIGN KEY ("product_id") REFERENCES "products"("id") ON DELETE CASCADE ON UPDATE NO ACTION`);
++        await queryRunner.query(`ALTER TABLE "reviews" ADD CONSTRAINT "FK_728447781a30bc3fcfe5c2f1cdf" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE NO ACTION`);
++    }
++
++    public async down(queryRunner: QueryRunner): Promise<void> {
++        await queryRunner.query(`ALTER TABLE "reviews" DROP CONSTRAINT "FK_728447781a30bc3fcfe5c2f1cdf"`);
++        await queryRunner.query(`ALTER TABLE "reviews" DROP CONSTRAINT "FK_9482e9567d8dcc2bc615981ef44"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_43968e5855f331f4f1355a3fb2"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_debbd6f89e227172a380a00901"`);
++        await queryRunner.query(`DROP INDEX "public"."IDX_728447781a30bc3fcfe5c2f1cd"`);
++        await queryRunner.query(`DROP TABLE "reviews"`);
++    }
++
++}
+diff --git a/src/modules/reviews/dto/review.dto.ts b/src/modules/reviews/dto/review.dto.ts
+new file mode 100644
+index 0000000..22301d8
+--- /dev/null
++++ b/src/modules/reviews/dto/review.dto.ts
+@@ -0,0 +1,36 @@
++import { Transform } from 'class-transformer';
++import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
++import type { Review } from '../review.entity';
++
++const trim = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
++
++export class CreateReviewDto {
++  @IsInt()
++  @Min(1)
++  @Max(5)
++  rating: number;
++
++  @IsOptional()
++  @Transform(trim)
++  @IsString()
++  @MaxLength(1000)
++  comment?: string;
++}
++
++export class ReviewResponseDto {
++  id: string;
++  productId: string;
++  rating: number;
++  comment: string | null;
++  createdAt: string;
++
++  static from(r: Review): ReviewResponseDto {
++    return {
++      id: r.id,
++      productId: r.productId,
++      rating: r.rating,
++      comment: r.comment,
++      createdAt: r.createdAt.toISOString(),
++    };
++  }
++}
+diff --git a/src/modules/reviews/review.entity.ts b/src/modules/reviews/review.entity.ts
+new file mode 100644
+index 0000000..19575be
+--- /dev/null
++++ b/src/modules/reviews/review.entity.ts
+@@ -0,0 +1,36 @@
++import { Check, Column, CreateDateColumn, Entity, Index, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
++import { Product } from '../products/product.entity';
++import { User } from '../users/user.entity';
++
++@Entity('reviews')
++@Check('"rating" BETWEEN 1 AND 5')
++// One review per user per product. Also serves lookups by product.
++@Index(['productId', 'userId'], { unique: true })
++// List a product's reviews newest first.
++@Index(['productId', 'createdAt'])
++export class Review {
++  @PrimaryGeneratedColumn('uuid')
++  id: string;
++
++  @Column({ type: 'uuid' })
++  productId: string;
++
++  @ManyToOne(() => Product, { onDelete: 'CASCADE' })
++  product?: Product;
++
++  @Index()
++  @Column({ type: 'uuid' })
++  userId: string;
++
++  @ManyToOne(() => User, { onDelete: 'CASCADE' })
++  user?: User;
++
++  @Column({ type: 'smallint' })
++  rating: number;
++
++  @Column({ type: 'varchar', length: 1000, nullable: true })
++  comment: string | null;
++
++  @CreateDateColumn({ type: 'timestamptz' })
++  createdAt: Date;
++}
+diff --git a/src/modules/reviews/reviews.controller.ts b/src/modules/reviews/reviews.controller.ts
+new file mode 100644
+index 0000000..bb19414
+--- /dev/null
++++ b/src/modules/reviews/reviews.controller.ts
+@@ -0,0 +1,26 @@
++import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
++import { PaginationQueryDto, type Paginated } from '../../common/pagination/pagination.dto';
++import type { AuthUser } from '../auth/auth.types';
++import { CurrentUser, Public } from '../auth/decorators';
++import { CreateReviewDto, ReviewResponseDto } from './dto/review.dto';
++import { ReviewsService } from './reviews.service';
++
++@Controller('products/:id/reviews')
++export class ReviewsController {
++  constructor(private readonly reviews: ReviewsService) {}
++
++  @Post()
++  create(
++    @CurrentUser() user: AuthUser,
++    @Param('id', ParseUUIDPipe) productId: string,
++    @Body() dto: CreateReviewDto,
++  ): Promise<ReviewResponseDto> {
++    return this.reviews.create(user.id, productId, dto);
++  }
++
++  @Public()
++  @Get()
++  list(@Param('id', ParseUUIDPipe) productId: string, @Query() query: PaginationQueryDto): Promise<Paginated<ReviewResponseDto>> {
++    return this.reviews.listForProduct(productId, query);
++  }
++}
+diff --git a/src/modules/reviews/reviews.module.ts b/src/modules/reviews/reviews.module.ts
+new file mode 100644
+index 0000000..9f55731
+--- /dev/null
++++ b/src/modules/reviews/reviews.module.ts
+@@ -0,0 +1,13 @@
++import { Module } from '@nestjs/common';
++import { TypeOrmModule } from '@nestjs/typeorm';
++import { ProductsModule } from '../products/products.module';
++import { Review } from './review.entity';
++import { ReviewsController } from './reviews.controller';
++import { ReviewsService } from './reviews.service';
++
++@Module({
++  imports: [TypeOrmModule.forFeature([Review]), ProductsModule],
++  controllers: [ReviewsController],
++  providers: [ReviewsService],
++})
++export class ReviewsModule {}
+diff --git a/src/modules/reviews/reviews.service.spec.ts b/src/modules/reviews/reviews.service.spec.ts
+new file mode 100644
+index 0000000..f452b29
+--- /dev/null
++++ b/src/modules/reviews/reviews.service.spec.ts
+@@ -0,0 +1,114 @@
++import { QueryFailedError, type Repository } from 'typeorm';
++import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
++import { PaginationQueryDto } from '../../common/pagination/pagination.dto';
++import type { ProductsService } from '../products/products.service';
++import type { Review } from './review.entity';
++import { ReviewsService } from './reviews.service';
++
++const PRODUCT_ID = '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11';
++const USER_ID = '3c7a3b0e-0000-4000-8000-000000000001';
++
++function review(overrides: Partial<Review> = {}): Review {
++  return {
++    id: '5b9a1c2d-0000-4000-8000-000000000002',
++    productId: PRODUCT_ID,
++    userId: USER_ID,
++    rating: 4,
++    comment: 'Nice mug',
++    createdAt: new Date('2026-01-01T00:00:00Z'),
++    ...overrides,
++  };
++}
++
++function pgError(code: string): QueryFailedError {
++  return new QueryFailedError('INSERT', [], Object.assign(new Error('db error'), { code }));
++}
++
++describe('ReviewsService', () => {
++  let repo: jest.Mocked<Pick<Repository<Review>, 'findAndCount' | 'save' | 'create'>>;
++  let products: jest.Mocked<Pick<ProductsService, 'get'>>;
++  let service: ReviewsService;
++
++  beforeEach(() => {
++    repo = {
++      findAndCount: jest.fn(),
++      save: jest.fn(),
++      create: jest.fn((data) => data as Review),
++    } as never;
++    products = { get: jest.fn().mockResolvedValue({ id: PRODUCT_ID }) };
++    service = new ReviewsService(repo as unknown as Repository<Review>, products as unknown as ProductsService);
++  });
++
++  it('creates a review for the current user', async () => {
++    repo.save.mockImplementation((data) => Promise.resolve(review(data as Partial<Review>)));
++
++    const result = await service.create(USER_ID, PRODUCT_ID, { rating: 5, comment: 'Great' });
++
++    expect(repo.create).toHaveBeenCalledWith({ productId: PRODUCT_ID, userId: USER_ID, rating: 5, comment: 'Great' });
++    expect(result).toEqual({
++      id: review().id,
++      productId: PRODUCT_ID,
++      rating: 5,
++      comment: 'Great',
++      createdAt: '2026-01-01T00:00:00.000Z',
++    });
++    expect(result).not.toHaveProperty('userId');
++  });
++
++  it('stores a missing or empty comment as null', async () => {
++    repo.save.mockImplementation((data) => Promise.resolve(review(data as Partial<Review>)));
++
++    const result = await service.create(USER_ID, PRODUCT_ID, { rating: 3, comment: '' });
++
++    expect(result.comment).toBeNull();
++  });
++
++  it('throws NotFoundError for an unknown product and does not insert', async () => {
++    products.get.mockRejectedValue(new NotFoundError('Product', PRODUCT_ID));
++
++    await expect(service.create(USER_ID, PRODUCT_ID, { rating: 5 })).rejects.toBeInstanceOf(NotFoundError);
++    expect(repo.save).not.toHaveBeenCalled();
++  });
++
++  it('throws ConflictError when the user already reviewed the product', async () => {
++    repo.save.mockRejectedValue(pgError('23505'));
++
++    await expect(service.create(USER_ID, PRODUCT_ID, { rating: 5 })).rejects.toBeInstanceOf(ConflictError);
++  });
++
++  it('throws NotFoundError when the product disappears before the insert', async () => {
++    repo.save.mockRejectedValue(pgError('23503'));
++
++    await expect(service.create(USER_ID, PRODUCT_ID, { rating: 5 })).rejects.toBeInstanceOf(NotFoundError);
++  });
++
++  it('rethrows unknown database errors', async () => {
++    const err = pgError('57014');
++    repo.save.mockRejectedValue(err);
++
++    await expect(service.create(USER_ID, PRODUCT_ID, { rating: 5 })).rejects.toBe(err);
++  });
++
++  it('lists reviews newest first with pagination', async () => {
++    repo.findAndCount.mockResolvedValue([[review()], 21]);
++    const query = Object.assign(new PaginationQueryDto(), { page: 2, limit: 20 });
++
++    const result = await service.listForProduct(PRODUCT_ID, query);
++
++    expect(repo.findAndCount).toHaveBeenCalledWith({
++      where: { productId: PRODUCT_ID },
++      order: { createdAt: 'DESC', id: 'ASC' },
++      skip: 20,
++      take: 20,
++    });
++    expect(result).toMatchObject({ total: 21, page: 2, limit: 20 });
++    expect(result.items).toHaveLength(1);
++  });
++
++  it('throws NotFoundError when listing reviews of an unknown product', async () => {
++    products.get.mockRejectedValue(new NotFoundError('Product', PRODUCT_ID));
++
++    await expect(service.listForProduct(PRODUCT_ID, new PaginationQueryDto())).rejects.toBeInstanceOf(NotFoundError);
++    expect(repo.findAndCount).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/reviews/reviews.service.ts b/src/modules/reviews/reviews.service.ts
+new file mode 100644
+index 0000000..98d2616
+--- /dev/null
++++ b/src/modules/reviews/reviews.service.ts
+@@ -0,0 +1,47 @@
++import { Injectable, Logger } from '@nestjs/common';
++import { InjectRepository } from '@nestjs/typeorm';
++import { Repository } from 'typeorm';
++import { isForeignKeyViolation, isUniqueViolation } from '../../common/errors/db-errors';
++import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
++import { paginate, type Paginated, PaginationQueryDto } from '../../common/pagination/pagination.dto';
++import { ProductsService } from '../products/products.service';
++import { CreateReviewDto, ReviewResponseDto } from './dto/review.dto';
++import { Review } from './review.entity';
++
++@Injectable()
++export class ReviewsService {
++  private readonly logger = new Logger(ReviewsService.name);
++
++  constructor(
++    @InjectRepository(Review) private readonly reviews: Repository<Review>,
++    private readonly products: ProductsService,
++  ) {}
++
++  /** One review per user per product, enforced by a unique index. */
++  async create(userId: string, productId: string, dto: CreateReviewDto): Promise<ReviewResponseDto> {
++    await this.products.get(productId);
++    try {
++      const saved = await this.reviews.save(
++        this.reviews.create({ productId, userId, rating: dto.rating, comment: dto.comment ? dto.comment : null }),
++      );
++      this.logger.log({ reviewId: saved.id, productId, userId }, 'Review created');
++      return ReviewResponseDto.from(saved);
++    } catch (err) {
++      if (isUniqueViolation(err)) throw new ConflictError('You have already reviewed this product', { productId });
++      // The product was deleted between the check and the insert.
++      if (isForeignKeyViolation(err)) throw new NotFoundError('Product', productId);
++      throw err;
++    }
++  }
++
++  async listForProduct(productId: string, query: PaginationQueryDto): Promise<Paginated<ReviewResponseDto>> {
++    await this.products.get(productId);
++    const [rows, total] = await this.reviews.findAndCount({
++      where: { productId },
++      order: { createdAt: 'DESC', id: 'ASC' },
++      skip: query.offset,
++      take: query.limit,
++    });
++    return paginate(rows.map((r) => ReviewResponseDto.from(r)), total, query);
++  }
++}
+diff --git a/test/reviews.e2e-spec.ts b/test/reviews.e2e-spec.ts
+new file mode 100644
+index 0000000..49eeb0f
+--- /dev/null
++++ b/test/reviews.e2e-spec.ts
+@@ -0,0 +1,134 @@
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface ReviewBody {
++  id: string;
++  productId: string;
++  rating: number;
++  comment: string | null;
++  createdAt: string;
++}
++
++const UNKNOWN_ID = '3c7a3b0e-0000-4000-8000-000000000000';
++
++describe('Product reviews (e2e)', () => {
++  let ctx: TestContext;
++  let adminToken: string;
++  let janeToken: string;
++  let samToken: string;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    adminToken = await ctx.login('admin@example.com', Role.Admin);
++    janeToken = await ctx.login('jane@example.com');
++    samToken = await ctx.login('sam@example.com');
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const createProduct = async (sku: string): Promise<string> => {
++    const res = await ctx
++      .http()
++      .post('/products')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ sku, name: `Product ${sku}`, priceCents: 1000 })
++      .expect(201);
++    return (res.body as { id: string }).id;
++  };
++
++  const postReview = (productId: string, token: string, body: object) =>
++    ctx.http().post(`/products/${productId}/reviews`).set('Authorization', `Bearer ${token}`).send(body);
++
++  it('creates a review and returns 201 with the review', async () => {
++    const productId = await createProduct('REV-1');
++
++    const res = await postReview(productId, janeToken, { rating: 5, comment: '  Great mug  ' }).expect(201);
++
++    expect(res.body).toEqual({
++      id: expect.any(String),
++      productId,
++      rating: 5,
++      comment: 'Great mug',
++      createdAt: expect.any(String),
++    });
++  });
++
++  it('accepts a review without a comment', async () => {
++    const productId = await createProduct('REV-2');
++
++    const res = await postReview(productId, janeToken, { rating: 3 }).expect(201);
++
++    expect(res.body.comment).toBeNull();
++  });
++
++  it('returns 409 CONFLICT for a second review by the same user', async () => {
++    const productId = await createProduct('REV-3');
++    await postReview(productId, janeToken, { rating: 4 }).expect(201);
++
++    const res = await postReview(productId, janeToken, { rating: 1 }).expect(409);
++
++    expect(res.body).toMatchObject({ statusCode: 409, code: 'CONFLICT' });
++    await postReview(productId, samToken, { rating: 2 }).expect(201);
++  });
++
++  it('returns 404 for an unknown product', async () => {
++    const res = await postReview(UNKNOWN_ID, janeToken, { rating: 4 }).expect(404);
++    expect(res.body).toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
++
++    const list = await ctx.http().get(`/products/${UNKNOWN_ID}/reviews`).expect(404);
++    expect(list.body.code).toBe('NOT_FOUND');
++  });
++
++  it('requires a logged-in user to post', async () => {
++    const productId = await createProduct('REV-4');
++
++    const res = await ctx.http().post(`/products/${productId}/reviews`).send({ rating: 5 }).expect(401);
++
++    expect(res.body.code).toBe('UNAUTHORIZED');
++  });
++
++  it.each([
++    ['rating below 1', { rating: 0 }],
++    ['rating above 5', { rating: 6 }],
++    ['non-integer rating', { rating: 4.5 }],
++    ['missing rating', { comment: 'no rating' }],
++    ['comment too long', { rating: 4, comment: 'x'.repeat(1001) }],
++    ['unknown field', { rating: 4, userId: UNKNOWN_ID }],
++  ])('rejects %s with 400 VALIDATION_FAILED', async (_name, body) => {
++    const productId = await createProduct(`REV-V-${Math.random().toString(36).slice(2, 8).toUpperCase()}`);
++
++    const res = await postReview(productId, janeToken, body).expect(400);
++
++    expect(res.body).toMatchObject({ statusCode: 400, code: 'VALIDATION_FAILED' });
++  });
++
++  it('rejects a product id that is not a uuid', async () => {
++    await postReview('not-a-uuid', janeToken, { rating: 4 }).expect(400);
++  });
++
++  it('lists reviews publicly, newest first, with pagination', async () => {
++    const productId = await createProduct('REV-LIST');
++    const first = await postReview(productId, janeToken, { rating: 5, comment: 'first' }).expect(201);
++    const second = await postReview(productId, samToken, { rating: 2, comment: 'second' }).expect(201);
++    const adminReview = await postReview(productId, adminToken, { rating: 4, comment: 'third' }).expect(201);
++
++    const page1 = await ctx.http().get(`/products/${productId}/reviews?limit=2`).expect(200);
++    const page2 = await ctx.http().get(`/products/${productId}/reviews?limit=2&page=2`).expect(200);
++
++    expect(page1.body).toMatchObject({ total: 3, page: 1, limit: 2 });
++    expect((page1.body.items as ReviewBody[]).map((r) => r.id)).toEqual([adminReview.body.id, second.body.id]);
++    expect(page2.body).toMatchObject({ total: 3, page: 2, limit: 2 });
++    expect((page2.body.items as ReviewBody[]).map((r) => r.id)).toEqual([first.body.id]);
++    expect(page1.body.items[0]).not.toHaveProperty('userId');
++  });
++
++  it('validates list pagination', async () => {
++    const productId = await createProduct('REV-PAGE');
++
++    const res = await ctx.http().get(`/products/${productId}/reviews?limit=1000`).expect(400);
++
++    expect(res.body.code).toBe('VALIDATION_FAILED');
++  });
++});

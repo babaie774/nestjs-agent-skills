@@ -1,0 +1,424 @@
+diff --git a/src/common/rate-limit/rate-limit.decorator.ts b/src/common/rate-limit/rate-limit.decorator.ts
+new file mode 100644
+index 0000000..98b9e56
+--- /dev/null
++++ b/src/common/rate-limit/rate-limit.decorator.ts
+@@ -0,0 +1,11 @@
++import { applyDecorators, SetMetadata, UseGuards } from '@nestjs/common';
++import { RATE_LIMIT, type RateLimitOptions } from './rate-limit.options';
++import { UserRateLimitGuard } from './user-rate-limit.guard';
++
++/**
++ * Limit a route per authenticated user. The counter lives in Redis, so the limit holds
++ * across app instances. Runs after the global JWT guard, so it needs a logged-in user
++ * (not for `@Public()` routes).
++ */
++export const RateLimit = (options: RateLimitOptions): MethodDecorator & ClassDecorator =>
++  applyDecorators(SetMetadata(RATE_LIMIT, options), UseGuards(UserRateLimitGuard));
+diff --git a/src/common/rate-limit/rate-limit.options.ts b/src/common/rate-limit/rate-limit.options.ts
+new file mode 100644
+index 0000000..c5bc407
+--- /dev/null
++++ b/src/common/rate-limit/rate-limit.options.ts
+@@ -0,0 +1,9 @@
++export const RATE_LIMIT = 'rateLimit:options';
++
++export interface RateLimitOptions {
++  /** Short, stable name used in the Redis key, e.g. `orders-create`. */
++  name: string;
++  /** Max requests per user in one window. */
++  limit: number;
++  windowSeconds: number;
++}
+diff --git a/src/common/rate-limit/user-rate-limit.guard.spec.ts b/src/common/rate-limit/user-rate-limit.guard.spec.ts
+new file mode 100644
+index 0000000..99963c6
+--- /dev/null
++++ b/src/common/rate-limit/user-rate-limit.guard.spec.ts
+@@ -0,0 +1,57 @@
++import type { ExecutionContext } from '@nestjs/common';
++import { Reflector } from '@nestjs/core';
++import type { RateLimiterService } from '../../infra/redis/rate-limiter.service';
++import { TooManyRequestsError, UnauthorizedError } from '../errors/domain.error';
++import type { RateLimitOptions } from './rate-limit.options';
++import { UserRateLimitGuard } from './user-rate-limit.guard';
++
++const OPTIONS: RateLimitOptions = { name: 'orders-create', limit: 10, windowSeconds: 60 };
++
++function contextFor(user: { id: string } | undefined, setHeader = jest.fn()): ExecutionContext {
++  return {
++    getHandler: () => () => undefined,
++    getClass: () => class {},
++    switchToHttp: () => ({ getRequest: () => ({ user }), getResponse: () => ({ setHeader }) }),
++  } as unknown as ExecutionContext;
++}
++
++describe('UserRateLimitGuard', () => {
++  const reflector = new Reflector();
++  let limiter: jest.Mocked<Pick<RateLimiterService, 'hit'>>;
++  let guard: UserRateLimitGuard;
++
++  beforeEach(() => {
++    limiter = { hit: jest.fn() };
++    guard = new UserRateLimitGuard(limiter as unknown as RateLimiterService, reflector);
++    jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue(OPTIONS);
++  });
++
++  afterEach(() => jest.restoreAllMocks());
++
++  it('does nothing on routes without @RateLimit', async () => {
++    jest.spyOn(reflector, 'getAllAndOverride').mockReturnValue(undefined);
++
++    await expect(guard.canActivate(contextFor({ id: 'u1' }))).resolves.toBe(true);
++    expect(limiter.hit).not.toHaveBeenCalled();
++  });
++
++  it('counts the request against the current user', async () => {
++    limiter.hit.mockResolvedValue({ allowed: true, count: 1, retryAfterSeconds: 60 });
++
++    await expect(guard.canActivate(contextFor({ id: 'u1' }))).resolves.toBe(true);
++    expect(limiter.hit).toHaveBeenCalledWith('orders-create', 'u1', 10, 60);
++  });
++
++  it('throws TooManyRequestsError and sets Retry-After when over the limit', async () => {
++    limiter.hit.mockResolvedValue({ allowed: false, count: 11, retryAfterSeconds: 30 });
++    const setHeader = jest.fn();
++
++    await expect(guard.canActivate(contextFor({ id: 'u1' }, setHeader))).rejects.toBeInstanceOf(TooManyRequestsError);
++    expect(setHeader).toHaveBeenCalledWith('Retry-After', '30');
++  });
++
++  it('rejects when there is no authenticated user', async () => {
++    await expect(guard.canActivate(contextFor(undefined))).rejects.toBeInstanceOf(UnauthorizedError);
++    expect(limiter.hit).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/common/rate-limit/user-rate-limit.guard.ts b/src/common/rate-limit/user-rate-limit.guard.ts
+new file mode 100644
+index 0000000..0828c83
+--- /dev/null
++++ b/src/common/rate-limit/user-rate-limit.guard.ts
+@@ -0,0 +1,33 @@
++import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
++import { Reflector } from '@nestjs/core';
++import type { Request, Response } from 'express';
++import { RateLimiterService } from '../../infra/redis/rate-limiter.service';
++import { TooManyRequestsError, UnauthorizedError } from '../errors/domain.error';
++import { RATE_LIMIT, type RateLimitOptions } from './rate-limit.options';
++
++@Injectable()
++export class UserRateLimitGuard implements CanActivate {
++  constructor(
++    private readonly limiter: RateLimiterService,
++    private readonly reflector: Reflector,
++  ) {}
++
++  async canActivate(context: ExecutionContext): Promise<boolean> {
++    const options = this.reflector.getAllAndOverride<RateLimitOptions | undefined>(RATE_LIMIT, [
++      context.getHandler(),
++      context.getClass(),
++    ]);
++    if (!options) return true;
++
++    const http = context.switchToHttp();
++    const req = http.getRequest<Request & { user?: { id: string } }>();
++    // The global JWT guard runs first; a missing user means the route was wired wrongly.
++    if (!req.user) throw new UnauthorizedError('Authentication required');
++
++    const result = await this.limiter.hit(options.name, req.user.id, options.limit, options.windowSeconds);
++    if (result.allowed) return true;
++
++    http.getResponse<Response>().setHeader('Retry-After', String(result.retryAfterSeconds));
++    throw new TooManyRequestsError('Too many requests. Try again later.', { retryAfterSeconds: result.retryAfterSeconds });
++  }
++}
+diff --git a/src/infra/redis/rate-limiter.service.spec.ts b/src/infra/redis/rate-limiter.service.spec.ts
+new file mode 100644
+index 0000000..cf8b016
+--- /dev/null
++++ b/src/infra/redis/rate-limiter.service.spec.ts
+@@ -0,0 +1,49 @@
++import type Redis from 'ioredis';
++import { RateLimiterService } from './rate-limiter.service';
++
++function limiterWith(evalImpl: jest.Mock): { limiter: RateLimiterService; redis: { eval: jest.Mock } } {
++  const redis = { eval: evalImpl };
++  return { limiter: new RateLimiterService(redis as unknown as Redis), redis };
++}
++
++describe('RateLimiterService', () => {
++  it('allows requests up to the limit', async () => {
++    const { limiter } = limiterWith(jest.fn().mockResolvedValue([10, 42]));
++
++    const result = await limiter.hit('orders-create', 'user-1', 10, 60);
++
++    expect(result).toEqual({ allowed: true, count: 10, retryAfterSeconds: 42 });
++  });
++
++  it('blocks the request after the limit and reports when the window resets', async () => {
++    const { limiter } = limiterWith(jest.fn().mockResolvedValue([11, 17]));
++
++    const result = await limiter.hit('orders-create', 'user-1', 10, 60);
++
++    expect(result).toEqual({ allowed: false, count: 11, retryAfterSeconds: 17 });
++  });
++
++  it('uses one key per limiter name and user, and passes the window as the TTL', async () => {
++    const { limiter, redis } = limiterWith(jest.fn().mockResolvedValue([1, 60]));
++
++    await limiter.hit('orders-create', 'user-1', 10, 60);
++
++    expect(redis.eval).toHaveBeenCalledWith(expect.any(String), 1, 'shop:v1:ratelimit:orders-create:user-1', 60);
++  });
++
++  it('never reports less than one second to wait', async () => {
++    const { limiter } = limiterWith(jest.fn().mockResolvedValue([11, 0]));
++
++    const result = await limiter.hit('orders-create', 'user-1', 10, 60);
++
++    expect(result.retryAfterSeconds).toBe(1);
++  });
++
++  it('allows the request when Redis is down', async () => {
++    const { limiter } = limiterWith(jest.fn().mockRejectedValue(new Error('down')));
++
++    const result = await limiter.hit('orders-create', 'user-1', 10, 60);
++
++    expect(result.allowed).toBe(true);
++  });
++});
+diff --git a/src/infra/redis/rate-limiter.service.ts b/src/infra/redis/rate-limiter.service.ts
+new file mode 100644
+index 0000000..3df4445
+--- /dev/null
++++ b/src/infra/redis/rate-limiter.service.ts
+@@ -0,0 +1,57 @@
++import { Inject, Injectable, Logger } from '@nestjs/common';
++import type Redis from 'ioredis';
++import { REDIS_CLIENT } from './redis.constants';
++
++export interface RateLimitResult {
++  allowed: boolean;
++  /** Requests counted in the current window, including this one. */
++  count: number;
++  /** Seconds until the window resets. */
++  retryAfterSeconds: number;
++}
++
++/**
++ * INCR and EXPIRE in one Lua script, so the counter can never be left without a TTL
++ * (a crash between two separate calls would lock the user out forever).
++ * The TTL check also repairs a key that somehow lost its expiry.
++ */
++const HIT_SCRIPT = `
++local count = redis.call('INCR', KEYS[1])
++if count == 1 then
++  redis.call('EXPIRE', KEYS[1], ARGV[1])
++end
++local ttl = redis.call('TTL', KEYS[1])
++if ttl < 0 then
++  redis.call('EXPIRE', KEYS[1], ARGV[1])
++  ttl = tonumber(ARGV[1])
++end
++return { count, ttl }
++`;
++
++/**
++ * Fixed-window rate limiter backed by Redis. The counter lives in Redis, so the limit
++ * is shared by every app instance.
++ * Redis is not the source of truth for anything here: if it is down we allow the
++ * request (fail open) instead of failing it.
++ */
++@Injectable()
++export class RateLimiterService {
++  private static readonly PREFIX = 'shop:v1:ratelimit';
++  private readonly logger = new Logger(RateLimiterService.name);
++
++  constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
++
++  key(name: string, subject: string): string {
++    return [RateLimiterService.PREFIX, name, subject].join(':');
++  }
++
++  async hit(name: string, subject: string, limit: number, windowSeconds: number): Promise<RateLimitResult> {
++    try {
++      const [count, ttl] = (await this.redis.eval(HIT_SCRIPT, 1, this.key(name, subject), windowSeconds)) as [number, number];
++      return { allowed: count <= limit, count, retryAfterSeconds: Math.max(1, ttl) };
++    } catch (err) {
++      this.logger.warn({ err, limiter: name }, 'Rate limiter Redis call failed, allowing request');
++      return { allowed: true, count: 0, retryAfterSeconds: 0 };
++    }
++  }
++}
+diff --git a/src/infra/redis/redis.module.ts b/src/infra/redis/redis.module.ts
+index f456ee1..5dbfc8e 100644
+--- a/src/infra/redis/redis.module.ts
++++ b/src/infra/redis/redis.module.ts
+@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
+ import Redis from 'ioredis';
+ import type { Env } from '../../config/env.validation';
+ import { CacheService } from './cache.service';
++import { RateLimiterService } from './rate-limiter.service';
+ import { REDIS_CLIENT } from './redis.constants';
+ 
+ @Global()
+@@ -15,8 +16,9 @@ import { REDIS_CLIENT } from './redis.constants';
+         new Redis(config.get('REDIS_URL', { infer: true }), { maxRetriesPerRequest: 3, lazyConnect: false }),
+     },
+     CacheService,
++    RateLimiterService,
+   ],
+-  exports: [REDIS_CLIENT, CacheService],
++  exports: [REDIS_CLIENT, CacheService, RateLimiterService],
+ })
+ export class RedisModule implements OnApplicationShutdown {
+   constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
+diff --git a/src/modules/orders/orders.controller.ts b/src/modules/orders/orders.controller.ts
+index 4bf32cb..b2749a6 100644
+--- a/src/modules/orders/orders.controller.ts
++++ b/src/modules/orders/orders.controller.ts
+@@ -1,4 +1,5 @@
+ import { BadRequestException, Body, Controller, Get, Headers, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
++import { RateLimit } from '../../common/rate-limit/rate-limit.decorator';
+ import { PaginationQueryDto, type Paginated } from '../../common/pagination/pagination.dto';
+ import type { AuthUser } from '../auth/auth.types';
+ import { CurrentUser } from '../auth/decorators';
+@@ -12,6 +13,7 @@ export class OrdersController {
+   constructor(private readonly orders: OrdersService) {}
+ 
+   @Post()
++  @RateLimit({ name: 'orders-create', limit: 10, windowSeconds: 60 })
+   create(
+     @CurrentUser() user: AuthUser,
+     @Headers('idempotency-key') idempotencyKey: string | undefined,
+diff --git a/test/orders-rate-limit.e2e-spec.ts b/test/orders-rate-limit.e2e-spec.ts
+new file mode 100644
+index 0000000..a98dd5d
+--- /dev/null
++++ b/test/orders-rate-limit.e2e-spec.ts
+@@ -0,0 +1,98 @@
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++const LIMIT = 10;
++
++describe('POST /orders rate limit (e2e)', () => {
++  let ctx: TestContext;
++  let productId: string;
++  let keySeq = 0;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    const adminToken = await ctx.login('rl-admin@example.com', Role.Admin);
++    const res = await ctx
++      .http()
++      .post('/products')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ sku: 'RL-1', name: 'Rate limit product', priceCents: 100, stock: 1000 })
++      .expect(201);
++    productId = (res.body as { id: string }).id;
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const createOrder = (app: TestContext, token: string) =>
++    app
++      .http()
++      .post('/orders')
++      .set('Authorization', `Bearer ${token}`)
++      .set('Idempotency-Key', `rate-limit-key-${String(++keySeq).padStart(4, '0')}`)
++      .send({ items: [{ productId, quantity: 1 }] });
++
++  it('allows 10 orders per user per minute and returns 429 for the 11th', async () => {
++    const token = await ctx.login('rl-alice@example.com');
++
++    for (let i = 0; i < LIMIT; i++) {
++      await createOrder(ctx, token).expect(201);
++    }
++    const blocked = await createOrder(ctx, token).expect(429);
++
++    expect(blocked.body).toMatchObject({ statusCode: 429, code: 'TOO_MANY_REQUESTS', path: '/orders' });
++    const retryAfter = Number(blocked.headers['retry-after']);
++    expect(retryAfter).toBeGreaterThan(0);
++    expect(retryAfter).toBeLessThanOrEqual(60);
++  });
++
++  it('keeps the counter in Redis with a TTL of at most the window', async () => {
++    const token = await ctx.login('rl-erin@example.com');
++    const me = await ctx.dataSource.query<Array<{ id: string }>>(`SELECT id FROM users WHERE email = $1`, ['rl-erin@example.com']);
++
++    await createOrder(ctx, token).expect(201);
++
++    const key = `shop:v1:ratelimit:orders-create:${me[0].id}`;
++    expect(await ctx.redis.get(key)).toBe('1');
++    const ttl = await ctx.redis.ttl(key);
++    expect(ttl).toBeGreaterThan(0);
++    expect(ttl).toBeLessThanOrEqual(60);
++  });
++
++  it('limits each user separately', async () => {
++    const busy = await ctx.login('rl-bob@example.com');
++    const other = await ctx.login('rl-carol@example.com');
++    for (let i = 0; i < LIMIT; i++) {
++      await createOrder(ctx, busy).expect(201);
++    }
++    await createOrder(ctx, busy).expect(429);
++
++    await createOrder(ctx, other).expect(201);
++  });
++
++  it('shares the limit across app instances', async () => {
++    const second = await createTestApp({ reset: false });
++    try {
++      const token = await ctx.login('rl-dave@example.com');
++      for (let i = 0; i < LIMIT; i++) {
++        await createOrder(i % 2 === 0 ? ctx : second, token).expect(201);
++      }
++
++      const res = await createOrder(second, token).expect(429);
++      expect(res.body.code).toBe('TOO_MANY_REQUESTS');
++      await createOrder(ctx, token).expect(429);
++    } finally {
++      await second.close();
++    }
++  });
++
++  it('does not rate limit unauthenticated requests before auth', async () => {
++    const res = await ctx
++      .http()
++      .post('/orders')
++      .set('Idempotency-Key', 'rate-limit-anon-0001')
++      .send({ items: [{ productId, quantity: 1 }] })
++      .expect(401);
++    expect(res.body.code).toBe('UNAUTHORIZED');
++  });
++});
+diff --git a/test/support/test-app.ts b/test/support/test-app.ts
+index 2a77fbc..a10445a 100644
+--- a/test/support/test-app.ts
++++ b/test/support/test-app.ts
+@@ -30,7 +30,12 @@ export interface TestContext {
+   close: () => Promise<void>;
+ }
+ 
+-export async function createTestApp(): Promise<TestContext> {
++export interface TestAppOptions {
++  /** Drop the database and flush Redis. Turn off to start a second instance on the same state. */
++  reset?: boolean;
++}
++
++export async function createTestApp({ reset = true }: TestAppOptions = {}): Promise<TestContext> {
+   const otp = new CapturingOtpSender();
+   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+     .overrideProvider(OTP_SENDER)
+@@ -43,7 +48,7 @@ export async function createTestApp(): Promise<TestContext> {
+ 
+   const dataSource = app.get(DataSource);
+   const redis = app.get<Redis>(REDIS_CLIENT);
+-  await resetState(dataSource, redis);
++  if (reset) await resetState(dataSource, redis);
+ 
+   const http = (): ReturnType<typeof request> => request(app.getHttpServer());
+ 
