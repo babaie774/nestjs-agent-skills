@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run every automatic check before asking for review.
+# Usage: bash review.sh [appDir=.]
+# Finds the other skills' scripts next to this skill folder.
+# Exit code 1 if any required check fails.
+
+set -uo pipefail
+
+APP_DIR="${1:-.}"
+SKILLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$APP_DIR" || exit 2
+
+failed=()
+run() {
+  local name="$1"; shift
+  printf '\n== %s ==\n' "$name"
+  if "$@"; then
+    printf -- '-- %s: ok\n' "$name"
+  else
+    printf -- '-- %s: FAILED\n' "$name"
+    failed+=("$name")
+  fi
+}
+
+has_script() { node -e "process.exit(require('./package.json').scripts?.['$1'] ? 0 : 1)" 2>/dev/null; }
+
+if has_script typecheck; then run "typecheck" npm run -s typecheck; else run "typecheck" npx tsc --noEmit; fi
+has_script lint && run "lint" npm run -s lint
+has_script test && run "unit tests" npm test --silent
+[ -d src/modules ] && run "module boundaries" node "$SKILLS_DIR/nestjs-module-scaffolding/scripts/check-boundaries.mjs" src/modules
+[ -d src/migrations ] && run "migrations" node "$SKILLS_DIR/typeorm-migrations/scripts/check-migration.mjs" src/migrations
+[ -d src ] && run "logging" node "$SKILLS_DIR/logging-observability/scripts/check-logging.mjs" src
+
+printf '\n== test coverage report (info only) ==\n'
+node "$SKILLS_DIR/nestjs-testing/scripts/find-untested.mjs" src test || true
+
+printf '\n'
+if [ ${#failed[@]} -gt 0 ]; then
+  printf 'FAILED: %s\n' "${failed[*]}"
+  exit 1
+fi
+printf 'All automatic checks passed. Now go through the manual checklist in SKILL.md.\n'
