@@ -1,0 +1,67 @@
+# Benchmark: with skills vs without skills
+
+The question: **does a coding agent write better NestJS code when these skills are installed?**
+
+## Method
+
+- **Same starting point.** Every run starts from a fresh copy of [`/example`](../example)
+  (a working shop API with tests).
+- **Same prompt.** Each of the [10 tasks](tasks) is a short feature request with a clear API
+  contract. The prompt does not mention the skills. In `skills` mode the skills are installed
+  in the copy (`.claude/skills` or `.agents/skills`), and the agent decides when to use them.
+- **Hidden acceptance tests.** Each task has e2e tests in [`checks/`](checks) that the agent
+  never sees. They are copied in only after the agent finishes, and run against real
+  PostgreSQL and Redis.
+- **Same scoring for both modes.** [`score.mjs`](score.mjs) runs commands and counts results.
+  Nothing is estimated by hand or by a model.
+
+## What is measured
+
+| Metric | How |
+|---|---|
+| Hidden acceptance tests passed | Jest e2e, hidden spec for the task |
+| Typecheck passes | `tsc --noEmit` |
+| Lint errors | ESLint (type-aware rules, `no-floating-promises`, `no-explicit-any`, `no-console`) |
+| Agent's own tests pass | `npm test` and `npm run test:e2e` after the agent finishes |
+| Review issues | Module boundary violations + unsafe migration errors + logging errors + files with no tests (the skill checker scripts, run the same way for both modes) |
+| Migrations in sync | Fresh DB → run migrations → `migration:generate --check` finds no diff |
+| Time and cost | Wall-clock time; cost and turns from Claude Code's JSON output |
+
+## The tasks
+
+| # | Task | What it tests |
+|---|---|---|
+| 01 | Product search and price filter | query DTOs, cache keys, invalidation |
+| 02 | Cancel an order | ownership, transactions, stock restore |
+| 03 | Product reviews | new module, entity, migration, unique rule |
+| 04 | Admin changes a user's role | RBAC, validation |
+| 05 | Low-stock alert to admins | BullMQ job, idempotency, WebSocket rooms |
+| 06 | User profile with phone | safe migration on a table with rows, DTO whitelist |
+| 07 | Daily sales report | SQL aggregation, date validation, caching |
+| 08 | Rate limit order creation | Redis counters that work across instances |
+| 09 | Soft-delete products | cache invalidation, 404 rules |
+| 10 | Coupon codes | concurrency: never exceed `maxUses` |
+
+## Run it
+
+```bash
+docker compose -f example/docker-compose.yml up -d   # PostgreSQL (+ shop_test DB) and Redis
+
+AGENT=claude bash benchmark/run.sh                 # all tasks, both modes
+AGENT=codex  bash benchmark/run.sh
+TASKS=01,05 RUNS=3 bash benchmark/run.sh           # subset, 3 runs each
+AGENT=none   bash benchmark/run.sh                 # no agent: checks the harness itself
+```
+
+Results go to `benchmark/results/<timestamp>/results.md` (plus one JSON file per run).
+The app copies the agent edits live in `$TMPDIR`, outside this repo, so the baseline agent
+cannot read the skills by accident.
+
+## Limits
+
+- Agents are not deterministic. Use `RUNS=3` or more before drawing conclusions.
+- The example app already shows good patterns, so the baseline is a strong one. The skills
+  must add value on top of a clean codebase, not only on top of a messy one.
+- The hidden tests check behavior, not code style. Style and structure show up in lint and
+  review-issue counts.
+- With `AGENT=none` (no changes), hidden tests mostly fail by design: the features do not exist yet.
