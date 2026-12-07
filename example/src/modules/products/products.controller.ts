@@ -9,12 +9,14 @@ import { ProductsService } from './products.service';
 export class ProductsController {
   constructor(private readonly products: ProductsService) {}
 
+  // public: guests can browse the catalog
   @Public()
   @Get()
   list(@Query() query: PaginationQueryDto): Promise<Paginated<ProductResponseDto>> {
     return this.products.list(query);
   }
 
+  // public: guests can open a product page
   @Public()
   @Get(':id')
   get(@Param('id', ParseUUIDPipe) id: string): Promise<ProductResponseDto> {

@@ -5,6 +5,8 @@ description: Use when adding or changing authentication, login, one-time codes (
 
 # Auth: JWT + OTP + RBAC
 
+> `<skills-dir>` is the folder where these skills are installed: `.claude/skills` for Claude Code, `.agents/skills` for Codex.
+
 Secure by default: **every route needs a valid JWT** unless it is marked `@Public()`.
 Roles are checked by a second global guard.
 
@@ -37,6 +39,35 @@ list(@Query() q: PaginationQueryDto) { ... }
 
 `JwtAuthGuard` reads `getAllAndOverride(IS_PUBLIC, [handler, class])`, verifies the token
 with `jwt.verifyAsync`, and sets `req.user = { id: payload.sub, role: payload.role }`.
+
+## Making a route public is a decision, not a fix
+
+The most common shortcut: a new route gets `@Public()` so its e2e test passes without a token.
+It compiles, the test is green, and the diff looks small. Do not do this.
+
+1. A new route is protected unless the task says it is public. If a test fails with 401,
+   log in through the test helper and send the token. Do not remove the auth.
+2. Every `@Public()` gets a reason comment right above it:
+
+   ```ts
+   // public: guests can browse the catalog
+   @Public()
+   @Get()
+   list(...) { ... }
+   ```
+3. Never put `@Public()` on a whole controller unless every route in it must be public
+   (login, health).
+4. Check the change before you finish:
+
+   ```bash
+   node <skills-dir>/nestjs-auth-jwt-otp-rbac/scripts/check-public-routes.mjs .            # uncommitted changes
+   node <skills-dir>/nestjs-auth-jwt-otp-rbac/scripts/check-public-routes.mjs --base origin/main .   # a branch
+   ```
+
+   It looks only at lines added in the change. It fails on a skip-auth decorator (`@Public`,
+   `@SkipAuth`, `@AllowAnonymous`, `@IsPublic`, or your own with `--decorators`) that has no
+   `// public:` reason when it is added next to a new route or on a whole controller. It warns
+   when one is added to an existing route.
 
 ## OTP rules
 
@@ -75,7 +106,8 @@ with `jwt.verifyAsync`, and sets `req.user = { id: payload.sub, role: payload.ro
 
 ## Done checklist
 
-- [ ] New routes are protected by default; public ones have `@Public()` on purpose
+- [ ] New routes are protected by default; every new `@Public()` has a `// public: <reason>` comment
+- [ ] `check-public-routes.mjs` passes
 - [ ] Admin-only routes have `@Roles(Role.Admin)` and an e2e test that a customer gets 403
 - [ ] User-owned resources are filtered by `userId` in the query; e2e test shows 404 for others
 - [ ] No secrets or codes in logs (`logging-observability` checker passes)

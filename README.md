@@ -19,7 +19,7 @@ reviewer would give, plus small scripts that check the result.
 |---|---|---|
 | [nestjs-module-scaffolding](skills/nestjs-module-scaffolding/SKILL.md) | Adding a feature module | `new-module.mjs`, `check-boundaries.mjs` |
 | [typeorm-migrations](skills/typeorm-migrations/SKILL.md) | Changing entities or the schema | `check-migration.mjs` |
-| [nestjs-auth-jwt-otp-rbac](skills/nestjs-auth-jwt-otp-rbac/SKILL.md) | Login, tokens, roles, route protection | |
+| [nestjs-auth-jwt-otp-rbac](skills/nestjs-auth-jwt-otp-rbac/SKILL.md) | Login, tokens, roles, route protection | `check-public-routes.mjs` |
 | [bullmq-jobs](skills/bullmq-jobs/SKILL.md) | Background jobs, retries, schedules | |
 | [nestjs-websocket-gateways](skills/nestjs-websocket-gateways/SKILL.md) | Real-time features, chat, notifications | |
 | [redis-caching](skills/redis-caching/SKILL.md) | Caching, rate limits, counters | |
@@ -76,6 +76,8 @@ Output on the example app (shortened):
 -- migrations: ok
 == logging ==
 -- logging: ok
+== public routes ==
+-- public routes: ok
 All automatic checks passed. Now go through the manual checklist in SKILL.md.
 ```
 

@@ -3,6 +3,7 @@ import { AuthService } from './auth.service';
 import { Public } from './decorators';
 import { RequestOtpDto, TokenResponseDto, VerifyOtpDto } from './dto/otp.dto';
 
+// public: these routes are how a user gets a token
 @Public()
 @Controller('auth')
 export class AuthController {

@@ -38,6 +38,9 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run test:e2e
+      - name: Skill script tests
+        working-directory: .
+        run: node --test "skills/*/scripts/tests/*.test.mjs"
       - name: Skill scripts self-check
         working-directory: .
         run: node skills/typeorm-migrations/scripts/check-migration.mjs example/src/migrations

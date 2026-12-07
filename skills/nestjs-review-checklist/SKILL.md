@@ -15,7 +15,8 @@ Run this **before you say a task is done**.
 bash <skills-dir>/nestjs-review-checklist/scripts/review.sh .
 ```
 
-It runs typecheck, lint, unit tests, module boundaries, migration safety and logging checks,
+It runs typecheck, lint, unit tests, module boundaries, migration safety, logging and
+new-public-route checks (set `REVIEW_BASE=origin/main` to check a whole branch),
 then prints untested files. Fix every failure. Then run the e2e tests (they need Postgres
 and Redis): `npm run test:e2e`.
 
@@ -29,7 +30,8 @@ and Redis): `npm run test:e2e`.
 - [ ] Pagination on every list endpoint, with a max `limit`; stable sort (`createdAt, id`)
 
 **Security**
-- [ ] Route is protected, or `@Public()` on purpose; roles via `@Roles`
+- [ ] Route is protected, or `@Public()` on purpose with a `// public: <reason>` comment; roles via `@Roles`
+- [ ] No test was made green by making a route public or removing a guard
 - [ ] Ownership filtered in the query; other users' resources return 404
 - [ ] All input validated by DTOs; unknown fields rejected
 - [ ] No secrets in code, logs, error bodies or job payloads
