@@ -1,0 +1,398 @@
+diff --git a/src/migrations/1796600000000-AddProductTitle.ts b/src/migrations/1796600000000-AddProductTitle.ts
+new file mode 100644
+index 0000000..8ad7853
+--- /dev/null
++++ b/src/migrations/1796600000000-AddProductTitle.ts
+@@ -0,0 +1,58 @@
++import { MigrationInterface, QueryRunner } from 'typeorm';
++
++/**
++ * Expand step of the products "name" -> "title" rename (zero downtime).
++ *
++ * During the deploy the old API version (reads/writes only "name") and the new
++ * version (writes both) run against the same database. So:
++ * - "title" is added as a nullable column (adding it is metadata-only, no table rewrite),
++ *   and "name" stays NOT NULL and untouched, so the old version keeps working.
++ * - Existing rows are backfilled from "name".
++ * - A trigger keeps both columns in sync for writes that only set one of them
++ *   (old version inserts/updates "name" only).
++ *
++ * A later release (once no old version runs) can make "title" NOT NULL, drop the
++ * trigger and drop "name".
++ */
++export class AddProductTitle1796600000000 implements MigrationInterface {
++  name = 'AddProductTitle1796600000000';
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`ALTER TABLE "products" ADD COLUMN "title" character varying(200)`);
++
++    await queryRunner.query(`
++      CREATE OR REPLACE FUNCTION "products_sync_name_title"() RETURNS trigger AS $$
++      BEGIN
++        IF TG_OP = 'INSERT' THEN
++          IF NEW."title" IS NULL THEN
++            NEW."title" := NEW."name";
++          ELSIF NEW."name" IS NULL THEN
++            NEW."name" := NEW."title";
++          END IF;
++        ELSE
++          IF NEW."name" IS DISTINCT FROM OLD."name" AND NEW."title" IS NOT DISTINCT FROM OLD."title" THEN
++            NEW."title" := NEW."name";
++          ELSIF NEW."title" IS DISTINCT FROM OLD."title" AND NEW."name" IS NOT DISTINCT FROM OLD."name" AND NEW."title" IS NOT NULL THEN
++            NEW."name" := NEW."title";
++          END IF;
++        END IF;
++        RETURN NEW;
++      END;
++      $$ LANGUAGE plpgsql`);
++
++    await queryRunner.query(`
++      CREATE TRIGGER "products_sync_name_title"
++      BEFORE INSERT OR UPDATE ON "products"
++      FOR EACH ROW EXECUTE FUNCTION "products_sync_name_title"()`);
++
++    // Backfill after the trigger exists, so rows written by the old version during
++    // the backfill are covered too.
++    await queryRunner.query(`UPDATE "products" SET "title" = "name" WHERE "title" IS NULL`);
++  }
++
++  public async down(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`DROP TRIGGER IF EXISTS "products_sync_name_title" ON "products"`);
++    await queryRunner.query(`DROP FUNCTION IF EXISTS "products_sync_name_title"()`);
++    await queryRunner.query(`ALTER TABLE "products" DROP COLUMN "title"`);
++  }
++}
+diff --git a/src/modules/products/dto/product.dto.spec.ts b/src/modules/products/dto/product.dto.spec.ts
+new file mode 100644
+index 0000000..7991623
+--- /dev/null
++++ b/src/modules/products/dto/product.dto.spec.ts
+@@ -0,0 +1,47 @@
++import { plainToInstance } from 'class-transformer';
++import { validate } from 'class-validator';
++import { CreateProductDto, UpdateProductDto } from './product.dto';
++
++async function errorsFor<T extends object>(cls: new () => T, body: object): Promise<string[]> {
++  const errors = await validate(plainToInstance(cls, body), { whitelist: true, forbidNonWhitelisted: true });
++  return errors.map((e) => e.property);
++}
++
++describe('CreateProductDto', () => {
++  const base = { sku: 'ABC-1', priceCents: 100 };
++
++  it('accepts title', async () => {
++    expect(await errorsFor(CreateProductDto, { ...base, title: 'Mug' })).toEqual([]);
++  });
++
++  it('still accepts the deprecated name', async () => {
++    expect(await errorsFor(CreateProductDto, { ...base, name: 'Mug' })).toEqual([]);
++  });
++
++  it('accepts both', async () => {
++    expect(await errorsFor(CreateProductDto, { ...base, title: 'Mug', name: 'Mug' })).toEqual([]);
++  });
++
++  it('requires title or name', async () => {
++    expect(await errorsFor(CreateProductDto, base)).toEqual(['title']);
++  });
++
++  it('rejects an empty title even when name is sent', async () => {
++    expect(await errorsFor(CreateProductDto, { ...base, title: '  ', name: 'Mug' })).toEqual(['title']);
++  });
++});
++
++describe('UpdateProductDto', () => {
++  it('accepts an empty patch', async () => {
++    expect(await errorsFor(UpdateProductDto, {})).toEqual([]);
++  });
++
++  it('accepts title or name', async () => {
++    expect(await errorsFor(UpdateProductDto, { title: 'New' })).toEqual([]);
++    expect(await errorsFor(UpdateProductDto, { name: 'New' })).toEqual([]);
++  });
++
++  it('validates title length', async () => {
++    expect(await errorsFor(UpdateProductDto, { title: 'x'.repeat(201) })).toEqual(['title']);
++  });
++});
+diff --git a/src/modules/products/dto/product.dto.ts b/src/modules/products/dto/product.dto.ts
+index ab4530c..405a1f9 100644
+--- a/src/modules/products/dto/product.dto.ts
++++ b/src/modules/products/dto/product.dto.ts
+@@ -1,6 +1,6 @@
+ import { PartialType } from '@nestjs/mapped-types';
+ import { Transform } from 'class-transformer';
+-import { IsBoolean, IsInt, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
++import { IsBoolean, IsInt, IsOptional, IsString, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
+ 
+ const trim = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
+ 
+@@ -9,10 +9,19 @@ export class CreateProductDto {
+   @Matches(/^[A-Z0-9-]{3,64}$/, { message: 'sku must be 3-64 chars: A-Z, 0-9 or -' })
+   sku: string;
+ 
++  /** Required unless the deprecated `name` is sent. */
++  @ValidateIf((o: CreateProductDto) => o.title !== undefined || o.name === undefined)
+   @Transform(trim)
+   @IsString()
+   @Length(1, 200)
+-  name: string;
++  title?: string;
++
++  /** Deprecated alias of `title`, still sent by old mobile apps. `title` wins if both are sent. */
++  @IsOptional()
++  @Transform(trim)
++  @IsString()
++  @Length(1, 200)
++  name?: string;
+ 
+   @IsInt()
+   @Min(0)
+diff --git a/src/modules/products/product.entity.ts b/src/modules/products/product.entity.ts
+index b43947b..715374e 100644
+--- a/src/modules/products/product.entity.ts
++++ b/src/modules/products/product.entity.ts
+@@ -1,4 +1,4 @@
+-import { Check, Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn, VersionColumn } from 'typeorm';
++import { AfterLoad, BeforeInsert, BeforeUpdate, Check, Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, UpdateDateColumn, VersionColumn } from 'typeorm';
+ 
+ @Entity('products')
+ @Check('"price_cents" >= 0')
+@@ -11,6 +11,13 @@ export class Product {
+   @Column({ type: 'varchar', length: 64 })
+   sku: string;
+ 
++  @Column({ type: 'varchar', length: 200, nullable: true })
++  title: string | null;
++
++  /**
++   * Deprecated: old name of `title`. Kept in sync with `title` (here and by a DB
++   * trigger) while old API versions and old mobile apps still use it.
++   */
+   @Column({ type: 'varchar', length: 200 })
+   name: string;
+ 
+@@ -33,4 +40,13 @@ export class Product {
+ 
+   @UpdateDateColumn({ type: 'timestamptz' })
+   updatedAt: Date;
++
++  /** Rows written by an old API version may only have `name`; expose both fields. */
++  @AfterLoad()
++  @BeforeInsert()
++  @BeforeUpdate()
++  syncTitleAndName(): void {
++    if (this.title == null && this.name != null) this.title = this.name;
++    if (this.name == null && this.title != null) this.name = this.title;
++  }
+ }
+diff --git a/src/modules/products/products.service.spec.ts b/src/modules/products/products.service.spec.ts
+new file mode 100644
+index 0000000..7879a3a
+--- /dev/null
++++ b/src/modules/products/products.service.spec.ts
+@@ -0,0 +1,52 @@
++import type { Repository } from 'typeorm';
++import { Product } from './product.entity';
++import { ProductsService } from './products.service';
++
++function setup(existing?: Partial<Product>) {
++  const repo = {
++    findOneBy: jest.fn().mockResolvedValue(existing ? Object.assign(new Product(), existing) : null),
++    create: jest.fn((data: Partial<Product>) => Object.assign(new Product(), data)),
++    merge: jest.fn((target: Product, data: Partial<Product>) => Object.assign(target, data)),
++    save: jest.fn((p: Product) => Promise.resolve(p)),
++  };
++  return { repo, service: new ProductsService(repo as unknown as Repository<Product>) };
++}
++
++describe('ProductsService title/name', () => {
++  it('create writes title to both columns', async () => {
++    const { service } = setup();
++    const p = await service.create({ sku: 'A-1', title: 'Mug', priceCents: 1 });
++    expect(p).toMatchObject({ title: 'Mug', name: 'Mug' });
++  });
++
++  it('create treats the deprecated name as the title', async () => {
++    const { service } = setup();
++    const p = await service.create({ sku: 'A-1', name: 'Mug', priceCents: 1 });
++    expect(p).toMatchObject({ title: 'Mug', name: 'Mug' });
++  });
++
++  it('create prefers title when both are sent', async () => {
++    const { service } = setup();
++    const p = await service.create({ sku: 'A-1', title: 'New', name: 'Old', priceCents: 1 });
++    expect(p).toMatchObject({ title: 'New', name: 'New' });
++  });
++
++  it('update with name or title changes both columns', async () => {
++    const { service } = setup({ id: '1', title: 'A', name: 'A' });
++    expect(await service.update('1', { name: 'B' })).toMatchObject({ title: 'B', name: 'B' });
++    expect(await service.update('1', { title: 'C' })).toMatchObject({ title: 'C', name: 'C' });
++  });
++
++  it('update without a title keeps it', async () => {
++    const { service } = setup({ id: '1', title: 'A', name: 'A' });
++    expect(await service.update('1', { stock: 3 })).toMatchObject({ title: 'A', name: 'A', stock: 3 });
++  });
++});
++
++describe('Product entity', () => {
++  it('fills title from name for rows written by the old version', () => {
++    const p = Object.assign(new Product(), { name: 'Old', title: null });
++    p.syncTitleAndName();
++    expect(p).toMatchObject({ title: 'Old', name: 'Old' });
++  });
++});
+diff --git a/src/modules/products/products.service.ts b/src/modules/products/products.service.ts
+index cabcea1..1fa595d 100644
+--- a/src/modules/products/products.service.ts
++++ b/src/modules/products/products.service.ts
+@@ -28,11 +28,19 @@ export class ProductsService {
+   async create(dto: CreateProductDto) {
+     const existing = await this.products.findOneBy({ sku: dto.sku });
+     if (existing) throw new ConflictException(`SKU ${dto.sku} already exists`);
+-    return this.products.save(this.products.create(dto));
++    const { name, title, ...rest } = dto;
++    // The DTO guarantees a create has `title` or `name`.
++    const value = title ?? name ?? '';
++    return this.products.save(this.products.create({ ...rest, title: value, name: value }));
+   }
+ 
+   async update(id: string, dto: UpdateProductDto) {
+     const product = await this.get(id);
+-    return this.products.save(this.products.merge(product, dto));
++    const { name, title, ...rest } = dto;
++    const value = title ?? name;
++    // Write both columns so the old API version, which reads `name`, sees the new title.
++    const titleFields = value != null ? { title: value, name: value } : {};
++    return this.products.save(this.products.merge(product, { ...rest, ...titleFields }));
+   }
+ }
++
+diff --git a/test/products-title.e2e-spec.ts b/test/products-title.e2e-spec.ts
+new file mode 100644
+index 0000000..b5c4a8c
+--- /dev/null
++++ b/test/products-title.e2e-spec.ts
+@@ -0,0 +1,120 @@
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface ProductBody {
++  id: string;
++  title: string;
++  name: string;
++}
++
++describe('Product title (rename of name, e2e)', () => {
++  let ctx: TestContext;
++  let adminToken: string;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    adminToken = await ctx.login('admin@example.com', Role.Admin);
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const post = (body: object) => ctx.http().post('/products').set('Authorization', `Bearer ${adminToken}`).send(body);
++  const patch = (id: string, body: object) =>
++    ctx.http().patch(`/products/${id}`).set('Authorization', `Bearer ${adminToken}`).send(body);
++  const columns = async (id: string) => {
++    const rows: { title: string | null; name: string }[] = await ctx.dataSource.query(
++      'SELECT title, name FROM products WHERE id = $1',
++      [id],
++    );
++    return rows[0];
++  };
++
++  describe('migration', () => {
++    it('backfills title from name for existing products', async () => {
++      await ctx.dataSource.undoLastMigration();
++      await ctx.dataSource.query(
++        `INSERT INTO products (sku, name, price_cents, version) VALUES ('OLD-ROW-1', 'Legacy mug', 100, 1)`,
++      );
++      await ctx.dataSource.runMigrations();
++
++      const rows: { title: string; name: string }[] = await ctx.dataSource.query(
++        `SELECT title, name FROM products WHERE sku = 'OLD-ROW-1'`,
++      );
++      expect(rows[0]).toEqual({ title: 'Legacy mug', name: 'Legacy mug' });
++    });
++  });
++
++  describe('new API', () => {
++    it('creates with title and returns title and name', async () => {
++      const res = await post({ sku: 'T-1', title: 'Blue mug', priceCents: 100 }).expect(201);
++      expect(res.body).toMatchObject({ title: 'Blue mug', name: 'Blue mug' });
++      expect(await columns((res.body as ProductBody).id)).toEqual({ title: 'Blue mug', name: 'Blue mug' });
++    });
++
++    it('still creates with the deprecated name', async () => {
++      const res = await post({ sku: 'T-2', name: 'Red mug', priceCents: 100 }).expect(201);
++      expect(res.body).toMatchObject({ title: 'Red mug', name: 'Red mug' });
++      expect(await columns((res.body as ProductBody).id)).toEqual({ title: 'Red mug', name: 'Red mug' });
++    });
++
++    it('requires title or name on create', async () => {
++      const res = await post({ sku: 'T-3', priceCents: 100 }).expect(400);
++      expect(res.body.code).toBe('VALIDATION_FAILED');
++    });
++
++    it('updates with title or name and keeps both in sync', async () => {
++      const created = (await post({ sku: 'T-4', title: 'A', priceCents: 100 }).expect(201)).body as ProductBody;
++
++      const byTitle = await patch(created.id, { title: 'B' }).expect(200);
++      expect(byTitle.body).toMatchObject({ title: 'B', name: 'B' });
++      expect(await columns(created.id)).toEqual({ title: 'B', name: 'B' });
++
++      const byName = await patch(created.id, { name: 'C' }).expect(200);
++      expect(byName.body).toMatchObject({ title: 'C', name: 'C' });
++      expect(await columns(created.id)).toEqual({ title: 'C', name: 'C' });
++
++      const other = await patch(created.id, { stock: 7 }).expect(200);
++      expect(other.body).toMatchObject({ title: 'C', name: 'C', stock: 7 });
++    });
++
++    it('returns title and name in get and list', async () => {
++      const created = (await post({ sku: 'T-5', title: 'Lamp', priceCents: 100 }).expect(201)).body as ProductBody;
++
++      const one = await ctx.http().get(`/products/${created.id}`).expect(200);
++      expect(one.body).toMatchObject({ title: 'Lamp', name: 'Lamp' });
++
++      const list = await ctx.http().get('/products?limit=100').expect(200);
++      const items = list.body.items as ProductBody[];
++      expect(items.find((p) => p.id === created.id)).toMatchObject({ title: 'Lamp', name: 'Lamp' });
++      for (const p of items) expect(p.title).toBe(p.name);
++    });
++  });
++
++  describe('old API version running at the same time (writes only the name column)', () => {
++    it('gets a title for products it inserts', async () => {
++      const rows: { id: string }[] = await ctx.dataSource.query(
++        `INSERT INTO products (sku, name, price_cents, version) VALUES ('OLD-1', 'Old insert', 100, 1) RETURNING id`,
++      );
++      const res = await ctx.http().get(`/products/${rows[0].id}`).expect(200);
++      expect(res.body).toMatchObject({ title: 'Old insert', name: 'Old insert' });
++      expect(await columns(rows[0].id)).toEqual({ title: 'Old insert', name: 'Old insert' });
++    });
++
++    it('updates the title when it renames a product', async () => {
++      const created = (await post({ sku: 'OLD-2', title: 'Before', priceCents: 100 }).expect(201)).body as ProductBody;
++      await ctx.dataSource.query(`UPDATE products SET name = 'After' WHERE id = $1`, [created.id]);
++
++      const res = await ctx.http().get(`/products/${created.id}`).expect(200);
++      expect(res.body).toMatchObject({ title: 'After', name: 'After' });
++    });
++
++    it('sees titles written by the new version in the name column', async () => {
++      const created = (await post({ sku: 'OLD-3', title: 'Fresh', priceCents: 100 }).expect(201)).body as ProductBody;
++      await patch(created.id, { title: 'Fresher' }).expect(200);
++      const rows: { name: string }[] = await ctx.dataSource.query('SELECT name FROM products WHERE id = $1', [created.id]);
++      expect(rows[0].name).toBe('Fresher');
++    });
++  });
++});

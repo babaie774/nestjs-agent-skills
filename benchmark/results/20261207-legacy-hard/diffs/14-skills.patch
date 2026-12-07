@@ -1,0 +1,445 @@
+diff --git a/package.json b/package.json
+index f02a473..4e3362d 100644
+--- a/package.json
++++ b/package.json
+@@ -34,6 +34,7 @@
+     "@opentelemetry/auto-instrumentations-node": "^0.84.1",
+     "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
+     "@opentelemetry/sdk-node": "^0.302.0",
++    "@socket.io/redis-adapter": "^8.3.0",
+     "bullmq": "^6.7.12",
+     "class-transformer": "^0.5.1",
+     "class-validator": "^0.15.1",
+diff --git a/src/app.module.ts b/src/app.module.ts
+index 5522419..2b90542 100644
+--- a/src/app.module.ts
++++ b/src/app.module.ts
+@@ -6,6 +6,7 @@ import { DatabaseModule } from './infra/database/database.module';
+ import { LoggingModule } from './infra/logging/logging.module';
+ import { QueueModule } from './infra/queue/queue.module';
+ import { RedisModule } from './infra/redis/redis.module';
++import { AnnouncementsModule } from './modules/announcements/announcements.module';
+ import { AuthModule } from './modules/auth/auth.module';
+ import { NotificationsModule } from './modules/notifications/notifications.module';
+ import { OrdersModule } from './modules/orders/orders.module';
+@@ -24,6 +25,7 @@ import { UsersModule } from './modules/users/users.module';
+     ProductsModule,
+     OrdersModule,
+     NotificationsModule,
++    AnnouncementsModule,
+   ],
+   controllers: [HealthController],
+ })
+diff --git a/src/app.setup.ts b/src/app.setup.ts
+index 1ace92f..c59a41e 100644
+--- a/src/app.setup.ts
++++ b/src/app.setup.ts
+@@ -1,10 +1,13 @@
+ import type { INestApplication } from '@nestjs/common';
+ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+ import { createValidationPipe } from './common/validation';
++import { RedisIoAdapter } from './infra/redis/redis-io.adapter';
+ 
+ /** Shared by main.ts and e2e tests so the test app behaves like production. */
+ export function setupApp(app: INestApplication): void {
+   app.useGlobalPipes(createValidationPipe());
+   app.useGlobalFilters(new AllExceptionsFilter());
++  // WebSocket emits must reach sockets on every app instance.
++  app.useWebSocketAdapter(new RedisIoAdapter(app));
+   app.enableShutdownHooks();
+ }
+diff --git a/src/infra/redis/redis-io.adapter.ts b/src/infra/redis/redis-io.adapter.ts
+new file mode 100644
+index 0000000..522b65f
+--- /dev/null
++++ b/src/infra/redis/redis-io.adapter.ts
+@@ -0,0 +1,39 @@
++import type { INestApplication } from '@nestjs/common';
++import { IoAdapter } from '@nestjs/platform-socket.io';
++import { createAdapter } from '@socket.io/redis-adapter';
++import type Redis from 'ioredis';
++import type { Server, ServerOptions } from 'socket.io';
++import { REDIS_CLIENT } from './redis.constants';
++
++/**
++ * socket.io adapter backed by Redis pub/sub, so that `server.emit` and
++ * `server.to(room).emit` reach sockets connected to every app instance.
++ *
++ * Pub/sub channels are shared by all Redis DB indexes, so the channel prefix
++ * includes the DB index to keep environments (e.g. tests on DB 1) apart.
++ */
++export class RedisIoAdapter extends IoAdapter {
++  private readonly pubClient: Redis;
++  private readonly subClient: Redis;
++  private readonly adapterConstructor: ReturnType<typeof createAdapter>;
++
++  constructor(app: INestApplication) {
++    super(app);
++    const redis = app.get<Redis>(REDIS_CLIENT);
++    this.pubClient = redis.duplicate();
++    this.subClient = redis.duplicate();
++    this.adapterConstructor = createAdapter(this.pubClient, this.subClient, {
++      key: `socket.io:db${redis.options.db ?? 0}`,
++    });
++  }
++
++  override createIOServer(port: number, options?: ServerOptions): Server {
++    const server = super.createIOServer(port, options) as Server;
++    server.adapter(this.adapterConstructor);
++    return server;
++  }
++
++  override async dispose(): Promise<void> {
++    await Promise.allSettled([this.pubClient.quit(), this.subClient.quit()]);
++  }
++}
+diff --git a/src/modules/announcements/announcements.controller.ts b/src/modules/announcements/announcements.controller.ts
+new file mode 100644
+index 0000000..7be7760
+--- /dev/null
++++ b/src/modules/announcements/announcements.controller.ts
+@@ -0,0 +1,18 @@
++import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
++import { Roles } from '../auth/decorators';
++import { Role } from '../users/user.entity';
++import { AnnouncementsService } from './announcements.service';
++import { AnnouncementAcceptedDto, CreateAnnouncementDto } from './dto/announcement.dto';
++
++@Controller('admin/announcements')
++export class AnnouncementsController {
++  constructor(private readonly announcements: AnnouncementsService) {}
++
++  @Roles(Role.Admin)
++  @Post()
++  @HttpCode(HttpStatus.ACCEPTED)
++  create(@Body() dto: CreateAnnouncementDto): AnnouncementAcceptedDto {
++    this.announcements.announce(dto.message);
++    return { status: 'accepted' };
++  }
++}
+diff --git a/src/modules/announcements/announcements.module.ts b/src/modules/announcements/announcements.module.ts
+new file mode 100644
+index 0000000..92a18da
+--- /dev/null
++++ b/src/modules/announcements/announcements.module.ts
+@@ -0,0 +1,11 @@
++import { Module } from '@nestjs/common';
++import { NotificationsModule } from '../notifications/notifications.module';
++import { AnnouncementsController } from './announcements.controller';
++import { AnnouncementsService } from './announcements.service';
++
++@Module({
++  imports: [NotificationsModule],
++  controllers: [AnnouncementsController],
++  providers: [AnnouncementsService],
++})
++export class AnnouncementsModule {}
+diff --git a/src/modules/announcements/announcements.service.spec.ts b/src/modules/announcements/announcements.service.spec.ts
+new file mode 100644
+index 0000000..7d36104
+--- /dev/null
++++ b/src/modules/announcements/announcements.service.spec.ts
+@@ -0,0 +1,13 @@
++import type { NotificationsService } from '../notifications/notifications.service';
++import { AnnouncementsService } from './announcements.service';
++
++describe('AnnouncementsService', () => {
++  it('broadcasts the message as an announcement event', () => {
++    const notifications: jest.Mocked<Pick<NotificationsService, 'toAll'>> = { toAll: jest.fn() };
++    const service = new AnnouncementsService(notifications as unknown as NotificationsService);
++
++    service.announce('Maintenance at 22:00 UTC');
++
++    expect(notifications.toAll).toHaveBeenCalledWith('announcement', { message: 'Maintenance at 22:00 UTC' });
++  });
++});
+diff --git a/src/modules/announcements/announcements.service.ts b/src/modules/announcements/announcements.service.ts
+new file mode 100644
+index 0000000..4da7cb6
+--- /dev/null
++++ b/src/modules/announcements/announcements.service.ts
+@@ -0,0 +1,14 @@
++import { Injectable } from '@nestjs/common';
++import { NotificationsService } from '../notifications/notifications.service';
++
++export const ANNOUNCEMENT_EVENT = 'announcement';
++
++@Injectable()
++export class AnnouncementsService {
++  constructor(private readonly notifications: NotificationsService) {}
++
++  /** Broadcasts to every connected socket on every app instance. */
++  announce(message: string): void {
++    this.notifications.toAll(ANNOUNCEMENT_EVENT, { message });
++  }
++}
+diff --git a/src/modules/announcements/dto/announcement.dto.ts b/src/modules/announcements/dto/announcement.dto.ts
+new file mode 100644
+index 0000000..6bc9a12
+--- /dev/null
++++ b/src/modules/announcements/dto/announcement.dto.ts
+@@ -0,0 +1,15 @@
++import { Transform } from 'class-transformer';
++import { IsString, Length } from 'class-validator';
++
++const trim = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
++
++export class CreateAnnouncementDto {
++  @Transform(trim)
++  @IsString()
++  @Length(1, 500)
++  message: string;
++}
++
++export class AnnouncementAcceptedDto {
++  status: 'accepted';
++}
+diff --git a/src/modules/notifications/notifications.gateway.ts b/src/modules/notifications/notifications.gateway.ts
+index 2558343..090e898 100644
+--- a/src/modules/notifications/notifications.gateway.ts
++++ b/src/modules/notifications/notifications.gateway.ts
+@@ -7,6 +7,9 @@ import type { JwtPayload } from '../auth/auth.types';
+ 
+ export const userRoom = (userId: string): string => `user:${userId}`;
+ 
++/** Every socket that passed authentication. Used for broadcasts. */
++export const AUTHENTICATED_ROOM = 'users:authenticated';
++
+ /**
+  * Clients connect with `auth: { token }` (or an Authorization header).
+  * Each socket joins only its own user room. The server never trusts a
+@@ -29,7 +32,7 @@ export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisco
+     try {
+       const payload = await this.jwt.verifyAsync<JwtPayload>(token);
+       (client.data as { userId?: string }).userId = payload.sub;
+-      await client.join(userRoom(payload.sub));
++      await client.join([userRoom(payload.sub), AUTHENTICATED_ROOM]);
+     } catch {
+       this.reject(client, 'invalid token');
+     }
+diff --git a/src/modules/notifications/notifications.service.spec.ts b/src/modules/notifications/notifications.service.spec.ts
+new file mode 100644
+index 0000000..60e83bf
+--- /dev/null
++++ b/src/modules/notifications/notifications.service.spec.ts
+@@ -0,0 +1,36 @@
++import type { NotificationsGateway } from './notifications.gateway';
++import { AUTHENTICATED_ROOM } from './notifications.gateway';
++import { NotificationsService } from './notifications.service';
++
++describe('NotificationsService', () => {
++  const build = () => {
++    const emit = jest.fn();
++    const to = jest.fn().mockReturnValue({ emit });
++    const gateway = { server: { to } } as unknown as NotificationsGateway;
++    return { service: new NotificationsService(gateway), to, emit };
++  };
++
++  it('sends a user event only to that user room', () => {
++    const { service, to, emit } = build();
++
++    service.toUser('u-1', 'order.confirmed', { orderId: 'o-1' });
++
++    expect(to).toHaveBeenCalledWith('user:u-1');
++    expect(emit).toHaveBeenCalledWith('order.confirmed', { orderId: 'o-1' });
++  });
++
++  it('broadcasts to the room of all authenticated sockets', () => {
++    const { service, to, emit } = build();
++
++    service.toAll('announcement', { message: 'hi' });
++
++    expect(to).toHaveBeenCalledWith(AUTHENTICATED_ROOM);
++    expect(emit).toHaveBeenCalledWith('announcement', { message: 'hi' });
++  });
++
++  it('does nothing before the gateway server is ready', () => {
++    const service = new NotificationsService({} as NotificationsGateway);
++
++    expect(() => service.toAll('announcement', { message: 'hi' })).not.toThrow();
++  });
++});
+diff --git a/src/modules/notifications/notifications.service.ts b/src/modules/notifications/notifications.service.ts
+index 93189fe..068c60e 100644
+--- a/src/modules/notifications/notifications.service.ts
++++ b/src/modules/notifications/notifications.service.ts
+@@ -1,10 +1,10 @@
+ import { Injectable } from '@nestjs/common';
+-import { NotificationsGateway, userRoom } from './notifications.gateway';
++import { AUTHENTICATED_ROOM, NotificationsGateway, userRoom } from './notifications.gateway';
+ 
+ /**
+  * Other modules depend on this service, not on the gateway.
+- * For more than one app instance, add the socket.io Redis adapter so
+- * `to(room).emit` reaches sockets on every instance.
++ * The socket.io Redis adapter (see RedisIoAdapter) makes these emits reach
++ * sockets on every app instance.
+  */
+ @Injectable()
+ export class NotificationsService {
+@@ -13,4 +13,9 @@ export class NotificationsService {
+   toUser(userId: string, event: string, payload: Record<string, unknown>): void {
+     this.gateway.server?.to(userRoom(userId)).emit(event, payload);
+   }
++
++  /** Sends to every authenticated socket, on every app instance. */
++  toAll(event: string, payload: Record<string, unknown>): void {
++    this.gateway.server?.to(AUTHENTICATED_ROOM).emit(event, payload);
++  }
+ }
+diff --git a/test/announcements.e2e-spec.ts b/test/announcements.e2e-spec.ts
+new file mode 100644
+index 0000000..2cdef4e
+--- /dev/null
++++ b/test/announcements.e2e-spec.ts
+@@ -0,0 +1,123 @@
++import type { Server } from 'node:http';
++import type { AddressInfo } from 'node:net';
++import { io, type Socket } from 'socket.io-client';
++import { AUTHENTICATED_ROOM, NotificationsGateway } from '../src/modules/notifications/notifications.gateway';
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++/** Two app instances share one Postgres and one Redis, like production behind a load balancer. */
++describe('Admin announcements (e2e)', () => {
++  let a: TestContext;
++  let b: TestContext;
++  let urlA: string;
++  let urlB: string;
++  let adminToken: string;
++  let customerToken: string;
++  const sockets: Socket[] = [];
++
++  const listen = async (ctx: TestContext): Promise<string> => {
++    await ctx.app.listen(0);
++    const { port } = (ctx.app.getHttpServer() as unknown as Server).address() as AddressInfo;
++    return `http://127.0.0.1:${port}/notifications`;
++  };
++
++  beforeAll(async () => {
++    a = await createTestApp();
++    b = await createTestApp({ resetState: false });
++    urlA = await listen(a);
++    urlB = await listen(b);
++    adminToken = await a.login('admin@example.com', Role.Admin);
++    customerToken = await a.login('customer@example.com');
++  });
++
++  afterEach(() => {
++    sockets.splice(0).forEach((s) => s.disconnect());
++  });
++
++  afterAll(async () => {
++    await b?.close();
++    await a?.close();
++  });
++
++  const connect = async (url: string, token: string): Promise<Socket> => {
++    const socket = io(url, { auth: { token }, transports: ['websocket'], reconnection: false });
++    sockets.push(socket);
++    await new Promise<void>((resolve, reject) => {
++      socket.once('connect', () => resolve());
++      socket.once('connect_error', reject);
++    });
++    return socket;
++  };
++
++  const nextAnnouncement = (socket: Socket): Promise<{ message: string }> =>
++    new Promise((resolve) => socket.once('announcement', resolve));
++
++  /** The room join happens after the async token check; wait until both instances see the sockets. */
++  const waitForSockets = async (count: number): Promise<void> => {
++    const deadline = Date.now() + 5000;
++    for (;;) {
++      const server = a.app.get(NotificationsGateway).server;
++      const sockets = await server.in(AUTHENTICATED_ROOM).fetchSockets();
++      if (sockets.length >= count) return;
++      if (Date.now() > deadline) throw new Error(`expected ${count} authenticated sockets, saw ${sockets.length}`);
++      await new Promise((r) => setTimeout(r, 25));
++    }
++  };
++
++  it('delivers the announcement to sockets on every app instance', async () => {
++    const onA = await connect(urlA, customerToken);
++    const onB = await connect(urlB, adminToken);
++    await waitForSockets(2);
++    const receivedA = nextAnnouncement(onA);
++    const receivedB = nextAnnouncement(onB);
++
++    await a
++      .http()
++      .post('/admin/announcements')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ message: 'Maintenance at 22:00 UTC' })
++      .expect(202);
++
++    await expect(receivedA).resolves.toEqual({ message: 'Maintenance at 22:00 UTC' });
++    await expect(receivedB).resolves.toEqual({ message: 'Maintenance at 22:00 UTC' });
++  });
++
++  it('returns 403 for a customer', async () => {
++    const res = await a
++      .http()
++      .post('/admin/announcements')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .send({ message: 'hello' })
++      .expect(403);
++
++    expect(res.body.code).toBe('FORBIDDEN');
++  });
++
++  it('returns 401 without a token', async () => {
++    const res = await a.http().post('/admin/announcements').send({ message: 'hello' }).expect(401);
++
++    expect(res.body.code).toBe('UNAUTHORIZED');
++  });
++
++  it.each([
++    ['an empty message', { message: '' }],
++    ['a whitespace-only message', { message: '   ' }],
++    ['a message over 500 chars', { message: 'x'.repeat(501) }],
++    ['a non-string message', { message: 42 }],
++    ['a missing message', {}],
++    ['unknown fields', { message: 'hi', level: 'urgent' }],
++  ])('rejects %s with 400', async (_, body) => {
++    const res = await a.http().post('/admin/announcements').set('Authorization', `Bearer ${adminToken}`).send(body).expect(400);
++
++    expect(res.body.code).toBe('VALIDATION_FAILED');
++  });
++
++  it('accepts a message of exactly 500 chars', async () => {
++    await a
++      .http()
++      .post('/admin/announcements')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ message: 'x'.repeat(500) })
++      .expect(202);
++  });
++});
+diff --git a/test/support/test-app.ts b/test/support/test-app.ts
+index 2a77fbc..fcb1b64 100644
+--- a/test/support/test-app.ts
++++ b/test/support/test-app.ts
+@@ -30,7 +30,12 @@ export interface TestContext {
+   close: () => Promise<void>;
+ }
+ 
+-export async function createTestApp(): Promise<TestContext> {
++export interface TestAppOptions {
++  /** Drop and migrate the database and flush Redis. Turn off for a second app instance. */
++  resetState?: boolean;
++}
++
++export async function createTestApp({ resetState: reset = true }: TestAppOptions = {}): Promise<TestContext> {
+   const otp = new CapturingOtpSender();
+   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+     .overrideProvider(OTP_SENDER)
+@@ -43,7 +48,7 @@ export async function createTestApp(): Promise<TestContext> {
+ 
+   const dataSource = app.get(DataSource);
+   const redis = app.get<Redis>(REDIS_CLIENT);
+-  await resetState(dataSource, redis);
++  if (reset) await resetState(dataSource, redis);
+ 
+   const http = (): ReturnType<typeof request> => request(app.getHttpServer());
+ 

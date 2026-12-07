@@ -1,0 +1,887 @@
+diff --git a/src/app.setup.ts b/src/app.setup.ts
+index 1ace92f..e285277 100644
+--- a/src/app.setup.ts
++++ b/src/app.setup.ts
+@@ -1,9 +1,14 @@
+ import type { INestApplication } from '@nestjs/common';
++import type { NestExpressApplication } from '@nestjs/platform-express';
+ import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+ import { createValidationPipe } from './common/validation';
+ 
++/** Bulk product imports send up to 5,000 items, more than the default 100kb body limit. */
++const JSON_BODY_LIMIT = '2mb';
++
+ /** Shared by main.ts and e2e tests so the test app behaves like production. */
+ export function setupApp(app: INestApplication): void {
++  (app as NestExpressApplication).useBodyParser('json', { limit: JSON_BODY_LIMIT });
+   app.useGlobalPipes(createValidationPipe());
+   app.useGlobalFilters(new AllExceptionsFilter());
+   app.enableShutdownHooks();
+diff --git a/src/migrations/1796635906834-AddProductImports.ts b/src/migrations/1796635906834-AddProductImports.ts
+new file mode 100644
+index 0000000..317c9e9
+--- /dev/null
++++ b/src/migrations/1796635906834-AddProductImports.ts
+@@ -0,0 +1,19 @@
++import { MigrationInterface, QueryRunner } from 'typeorm';
++
++export class AddProductImports1796635906834 implements MigrationInterface {
++  name = 'AddProductImports1796635906834';
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`CREATE TYPE "public"."product_import_status" AS ENUM('pending', 'processing', 'completed', 'failed')`);
++    await queryRunner.query(
++      `CREATE TABLE "product_imports" ("id" uuid NOT NULL, "status" "public"."product_import_status" NOT NULL DEFAULT 'pending', "total" integer NOT NULL, "processed" integer NOT NULL DEFAULT '0', "items" jsonb NOT NULL, "error" character varying(500), "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), "updated_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "CHK_3bbdcf529c3f38d573428f21c6" CHECK ("processed" >= 0 AND "processed" <= "total"), CONSTRAINT "PK_product_imports" PRIMARY KEY ("id"))`,
++    );
++  }
++
++  public async down(queryRunner: QueryRunner): Promise<void> {
++    // safe: drops only the table and type created in up(); import history is disposable.
++    await queryRunner.query(`DROP TABLE "product_imports"`);
++    // safe: type created in up(), no other table uses it.
++    await queryRunner.query(`DROP TYPE "public"."product_import_status"`);
++  }
++}
+diff --git a/src/modules/products/dto/product-import.dto.ts b/src/modules/products/dto/product-import.dto.ts
+new file mode 100644
+index 0000000..0d4929a
+--- /dev/null
++++ b/src/modules/products/dto/product-import.dto.ts
+@@ -0,0 +1,37 @@
++import { PickType } from '@nestjs/mapped-types';
++import { Type } from 'class-transformer';
++import { ArrayMaxSize, ArrayMinSize, IsArray, IsUUID, ValidateNested } from 'class-validator';
++import type { ProductImport, ProductImportStatus } from '../product-import.entity';
++import { CreateProductDto } from './product.dto';
++
++export const MAX_IMPORT_ITEMS = 5_000;
++
++/** Same rules as POST /products. */
++export class ImportProductItemDto extends PickType(CreateProductDto, ['sku', 'name', 'priceCents', 'stock'] as const) {}
++
++export class StartProductImportDto {
++  @IsUUID()
++  importId: string;
++
++  @IsArray()
++  @ArrayMinSize(1)
++  @ArrayMaxSize(MAX_IMPORT_ITEMS)
++  @ValidateNested({ each: true })
++  @Type(() => ImportProductItemDto)
++  items: ImportProductItemDto[];
++}
++
++export class ProductImportAcceptedDto {
++  importId: string;
++}
++
++export class ProductImportStatusDto {
++  importId: string;
++  status: ProductImportStatus;
++  total: number;
++  processed: number;
++
++  static from(entity: Pick<ProductImport, 'id' | 'status' | 'total' | 'processed'>): ProductImportStatusDto {
++    return { importId: entity.id, status: entity.status, total: entity.total, processed: entity.processed };
++  }
++}
+diff --git a/src/modules/products/product-import.entity.ts b/src/modules/products/product-import.entity.ts
+new file mode 100644
+index 0000000..4de371d
+--- /dev/null
++++ b/src/modules/products/product-import.entity.ts
+@@ -0,0 +1,50 @@
++import { Check, Column, CreateDateColumn, Entity, PrimaryColumn, UpdateDateColumn } from 'typeorm';
++
++export enum ProductImportStatus {
++  Pending = 'pending',
++  Processing = 'processing',
++  Completed = 'completed',
++  Failed = 'failed',
++}
++
++/** One row of an import, as validated by the API. `stock` is optional like in POST /products. */
++export interface ProductImportItem {
++  sku: string;
++  name: string;
++  priceCents: number;
++  stock?: number;
++}
++
++/**
++ * A bulk product import. The id is chosen by the client so that a retried
++ * request does not start a second import.
++ */
++@Entity('product_imports')
++@Check('"processed" >= 0 AND "processed" <= "total"')
++export class ProductImport {
++  @PrimaryColumn({ type: 'uuid' })
++  id: string;
++
++  @Column({ type: 'enum', enum: ProductImportStatus, enumName: 'product_import_status', default: ProductImportStatus.Pending })
++  status: ProductImportStatus;
++
++  @Column({ type: 'integer' })
++  total: number;
++
++  /** Number of items already written. The worker resumes from here after a retry. */
++  @Column({ type: 'integer', default: 0 })
++  processed: number;
++
++  /** Items waiting to be imported. Cleared when the import completes. */
++  @Column({ type: 'jsonb' })
++  items: ProductImportItem[];
++
++  @Column({ type: 'varchar', length: 500, nullable: true })
++  error: string | null;
++
++  @CreateDateColumn({ type: 'timestamptz' })
++  createdAt: Date;
++
++  @UpdateDateColumn({ type: 'timestamptz' })
++  updatedAt: Date;
++}
+diff --git a/src/modules/products/product-imports.controller.ts b/src/modules/products/product-imports.controller.ts
+new file mode 100644
+index 0000000..ee2d580
+--- /dev/null
++++ b/src/modules/products/product-imports.controller.ts
+@@ -0,0 +1,22 @@
++import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post } from '@nestjs/common';
++import { Roles } from '../auth/decorators';
++import { Role } from '../users/user.entity';
++import { ProductImportAcceptedDto, ProductImportStatusDto, StartProductImportDto } from './dto/product-import.dto';
++import { ProductImportsService } from './product-imports.service';
++
++@Roles(Role.Admin)
++@Controller('admin/products/import')
++export class ProductImportsController {
++  constructor(private readonly imports: ProductImportsService) {}
++
++  @Post()
++  @HttpCode(HttpStatus.ACCEPTED)
++  start(@Body() dto: StartProductImportDto): Promise<ProductImportAcceptedDto> {
++    return this.imports.start(dto);
++  }
++
++  @Get(':importId')
++  get(@Param('importId', ParseUUIDPipe) importId: string): Promise<ProductImportStatusDto> {
++    return this.imports.getStatus(importId);
++  }
++}
+diff --git a/src/modules/products/product-imports.processor.spec.ts b/src/modules/products/product-imports.processor.spec.ts
+new file mode 100644
+index 0000000..993e8bc
+--- /dev/null
++++ b/src/modules/products/product-imports.processor.spec.ts
+@@ -0,0 +1,56 @@
++import { Job, UnrecoverableError } from 'bullmq';
++import { NotFoundError } from '../../common/errors/domain.error';
++import { ProductImportsProcessor } from './product-imports.processor';
++import { ProductImportJob, type RunProductImportJobData } from './product-imports.queue';
++import type { ProductImportsService } from './product-imports.service';
++
++const IMPORT_ID = '5b0f3c7e-8a52-4c2e-9d0f-6d1a2b3c4d5e';
++
++const fakeJob = (overrides: Partial<Job<RunProductImportJobData>> = {}): Job<RunProductImportJobData> =>
++  ({ id: 'job-1', name: ProductImportJob.Run, data: { importId: IMPORT_ID }, attemptsMade: 1, opts: { attempts: 5 }, ...overrides }) as Job<RunProductImportJobData>;
++
++describe('ProductImportsProcessor', () => {
++  let service: jest.Mocked<Pick<ProductImportsService, 'run' | 'markFailed'>>;
++  let processor: ProductImportsProcessor;
++
++  beforeEach(() => {
++    service = { run: jest.fn().mockResolvedValue(undefined), markFailed: jest.fn().mockResolvedValue(undefined) };
++    processor = new ProductImportsProcessor(service as unknown as ProductImportsService);
++  });
++
++  it('runs the import named in the job', async () => {
++    await processor.process(fakeJob());
++
++    expect(service.run).toHaveBeenCalledWith(IMPORT_ID);
++  });
++
++  it('rejects an unknown job name as unrecoverable', async () => {
++    await expect(processor.process(fakeJob({ name: 'other' }))).rejects.toBeInstanceOf(UnrecoverableError);
++    expect(service.run).not.toHaveBeenCalled();
++  });
++
++  it('turns a missing import into an unrecoverable error', async () => {
++    service.run.mockRejectedValue(new NotFoundError('Product import', IMPORT_ID));
++
++    await expect(processor.process(fakeJob())).rejects.toBeInstanceOf(UnrecoverableError);
++  });
++
++  it('rethrows temporary errors so BullMQ retries', async () => {
++    const error = new Error('connection reset');
++    service.run.mockRejectedValue(error);
++
++    await expect(processor.process(fakeJob())).rejects.toBe(error);
++  });
++
++  it('marks the import failed after the last attempt', async () => {
++    await processor.onFailed(fakeJob({ attemptsMade: 5 }), new Error('boom'));
++
++    expect(service.markFailed).toHaveBeenCalledWith(IMPORT_ID, 'boom');
++  });
++
++  it('does not mark the import failed while retries remain', async () => {
++    await processor.onFailed(fakeJob({ attemptsMade: 2 }), new Error('boom'));
++
++    expect(service.markFailed).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/products/product-imports.processor.ts b/src/modules/products/product-imports.processor.ts
+new file mode 100644
+index 0000000..834f306
+--- /dev/null
++++ b/src/modules/products/product-imports.processor.ts
+@@ -0,0 +1,39 @@
++import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
++import { Logger } from '@nestjs/common';
++import { Job, UnrecoverableError } from 'bullmq';
++import { NotFoundError } from '../../common/errors/domain.error';
++import { PRODUCT_IMPORTS_QUEUE, ProductImportJob, type RunProductImportJobData } from './product-imports.queue';
++import { ProductImportsService } from './product-imports.service';
++
++// Low concurrency: each job writes thousands of rows.
++@Processor(PRODUCT_IMPORTS_QUEUE, { concurrency: 2 })
++export class ProductImportsProcessor extends WorkerHost {
++  private readonly logger = new Logger(ProductImportsProcessor.name);
++
++  constructor(private readonly imports: ProductImportsService) {
++    super();
++  }
++
++  async process(job: Job<RunProductImportJobData>): Promise<void> {
++    if ((job.name as ProductImportJob) !== ProductImportJob.Run) throw new UnrecoverableError(`Unknown job ${job.name}`);
++    try {
++      await this.imports.run(job.data.importId);
++    } catch (err) {
++      if (err instanceof NotFoundError) throw new UnrecoverableError(err.message);
++      throw err;
++    }
++  }
++
++  @OnWorkerEvent('failed')
++  async onFailed(job: Job<RunProductImportJobData> | undefined, err: Error): Promise<void> {
++    if (!job) return;
++    const finalAttempt = err instanceof UnrecoverableError || job.attemptsMade >= (job.opts.attempts ?? 1);
++    this.logger.error(
++      { jobId: job.id, name: job.name, importId: job.data.importId, attemptsMade: job.attemptsMade, finalAttempt, err },
++      'Product import job failed',
++    );
++    if (finalAttempt && (job.name as ProductImportJob) === ProductImportJob.Run) {
++      await this.imports.markFailed(job.data.importId, err.message);
++    }
++  }
++}
+diff --git a/src/modules/products/product-imports.queue.ts b/src/modules/products/product-imports.queue.ts
+new file mode 100644
+index 0000000..f40c849
+--- /dev/null
++++ b/src/modules/products/product-imports.queue.ts
+@@ -0,0 +1,12 @@
++export const PRODUCT_IMPORTS_QUEUE = 'product-imports';
++
++export enum ProductImportJob {
++  Run = 'product-import.run',
++}
++
++export interface RunProductImportJobData {
++  importId: string;
++}
++
++/** Deterministic job id: posting the same import twice never adds a second job. */
++export const productImportJobId = (importId: string): string => `product-import-${importId}`;
+diff --git a/src/modules/products/product-imports.service.spec.ts b/src/modules/products/product-imports.service.spec.ts
+new file mode 100644
+index 0000000..416350f
+--- /dev/null
++++ b/src/modules/products/product-imports.service.spec.ts
+@@ -0,0 +1,230 @@
++import type { Queue } from 'bullmq';
++import type { DataSource, EntityManager, Repository } from 'typeorm';
++import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
++import type { StartProductImportDto } from './dto/product-import.dto';
++import { ProductImport, ProductImportItem, ProductImportStatus } from './product-import.entity';
++import { ProductImportJob, type RunProductImportJobData } from './product-imports.queue';
++import { IMPORT_BATCH_SIZE, ProductImportsService } from './product-imports.service';
++
++const IMPORT_ID = '5b0f3c7e-8a52-4c2e-9d0f-6d1a2b3c4d5e';
++
++interface QueryBuilderFake {
++  insert: jest.Mock;
++  into: jest.Mock;
++  values: jest.Mock;
++  orIgnore: jest.Mock;
++  update: jest.Mock;
++  set: jest.Mock;
++  where: jest.Mock;
++  execute: jest.Mock;
++}
++
++function makeQueryBuilder(): QueryBuilderFake {
++  const qb = {} as QueryBuilderFake;
++  for (const key of ['insert', 'into', 'values', 'orIgnore', 'update', 'set', 'where'] as const) {
++    qb[key] = jest.fn().mockReturnValue(qb);
++  }
++  qb.execute = jest.fn().mockResolvedValue({ affected: 1 });
++  return qb;
++}
++
++function makeImport(overrides: Partial<ProductImport> = {}): ProductImport {
++  const items: ProductImportItem[] = [{ sku: 'SKU-1', name: 'One', priceCents: 100, stock: 1 }];
++  return {
++    id: IMPORT_ID,
++    status: ProductImportStatus.Pending,
++    total: items.length,
++    processed: 0,
++    items,
++    error: null,
++    createdAt: new Date(),
++    updatedAt: new Date(),
++    ...overrides,
++  };
++}
++
++const itemsOf = (count: number): ProductImportItem[] =>
++  Array.from({ length: count }, (_, i) => ({ sku: `SKU-${String(i).padStart(5, '0')}`, name: `P${i}`, priceCents: i, stock: i }));
++
++describe('ProductImportsService', () => {
++  let repo: jest.Mocked<Pick<Repository<ProductImport>, 'findOne' | 'findOneBy' | 'update' | 'createQueryBuilder'>>;
++  let queue: jest.Mocked<Pick<Queue<RunProductImportJobData>, 'add'>>;
++  let manager: jest.Mocked<Pick<EntityManager, 'update' | 'query'>>;
++  let dataSource: { transaction: jest.Mock };
++  let qb: QueryBuilderFake;
++  let service: ProductImportsService;
++
++  beforeEach(() => {
++    qb = makeQueryBuilder();
++    repo = {
++      findOne: jest.fn(),
++      findOneBy: jest.fn(),
++      update: jest.fn().mockResolvedValue({ affected: 1 }),
++      createQueryBuilder: jest.fn().mockReturnValue(qb),
++    };
++    queue = { add: jest.fn().mockResolvedValue(undefined) };
++    manager = {
++      update: jest.fn().mockResolvedValue({ affected: 1 }),
++      query: jest.fn().mockResolvedValue([]),
++    };
++    dataSource = { transaction: jest.fn((work: (m: EntityManager) => Promise<unknown>) => work(manager as unknown as EntityManager)) };
++    service = new ProductImportsService(
++      dataSource as unknown as DataSource,
++      repo as unknown as Repository<ProductImport>,
++      queue as unknown as Queue<RunProductImportJobData>,
++    );
++  });
++
++  describe('start', () => {
++    const dto: StartProductImportDto = { importId: IMPORT_ID, items: [{ sku: 'SKU-1', name: 'One', priceCents: 100, stock: 2 }] };
++
++    it('stores the import and enqueues one job with a deterministic id', async () => {
++      repo.findOne.mockResolvedValue(makeImport());
++
++      const result = await service.start(dto);
++
++      expect(result).toEqual({ importId: IMPORT_ID });
++      expect(qb.values).toHaveBeenCalledWith(expect.objectContaining({ id: IMPORT_ID, total: 1, processed: 0 }));
++      expect(qb.orIgnore).toHaveBeenCalled();
++      expect(queue.add).toHaveBeenCalledWith(ProductImportJob.Run, { importId: IMPORT_ID }, { jobId: `product-import-${IMPORT_ID}` });
++    });
++
++    it('does not enqueue again when the import already started', async () => {
++      repo.findOne.mockResolvedValue(makeImport({ status: ProductImportStatus.Completed }));
++
++      const result = await service.start(dto);
++
++      expect(result).toEqual({ importId: IMPORT_ID });
++      expect(queue.add).not.toHaveBeenCalled();
++    });
++  });
++
++  describe('getStatus', () => {
++    it('returns the status DTO', async () => {
++      repo.findOne.mockResolvedValue(makeImport({ status: ProductImportStatus.Processing, total: 10, processed: 4 }));
++
++      await expect(service.getStatus(IMPORT_ID)).resolves.toEqual({
++        importId: IMPORT_ID,
++        status: ProductImportStatus.Processing,
++        total: 10,
++        processed: 4,
++      });
++    });
++
++    it('throws NotFoundError for an unknown import', async () => {
++      repo.findOne.mockResolvedValue(null);
++
++      await expect(service.getStatus(IMPORT_ID)).rejects.toBeInstanceOf(NotFoundError);
++    });
++  });
++
++  describe('run', () => {
++    it('writes items in batches, records progress and completes', async () => {
++      const total = IMPORT_BATCH_SIZE + 10;
++      repo.findOneBy.mockResolvedValue(makeImport({ items: itemsOf(total), total }));
++
++      await service.run(IMPORT_ID);
++
++      expect(repo.update).toHaveBeenCalledWith(
++        { id: IMPORT_ID, status: ProductImportStatus.Pending },
++        { status: ProductImportStatus.Processing },
++      );
++      expect(manager.update).toHaveBeenNthCalledWith(
++        1,
++        ProductImport,
++        { id: IMPORT_ID, status: ProductImportStatus.Processing, processed: 0 },
++        { processed: IMPORT_BATCH_SIZE },
++      );
++      expect(manager.update).toHaveBeenNthCalledWith(
++        2,
++        ProductImport,
++        { id: IMPORT_ID, status: ProductImportStatus.Processing, processed: IMPORT_BATCH_SIZE },
++        { processed: total },
++      );
++      expect(manager.query).toHaveBeenCalledTimes(2);
++      expect(qb.set).toHaveBeenCalledWith(expect.objectContaining({ status: ProductImportStatus.Completed }));
++    });
++
++    it('is a no-op when the import is already completed (job runs twice)', async () => {
++      repo.findOneBy.mockResolvedValue(makeImport({ status: ProductImportStatus.Completed, processed: 1 }));
++
++      await service.run(IMPORT_ID);
++
++      expect(dataSource.transaction).not.toHaveBeenCalled();
++      expect(repo.update).not.toHaveBeenCalled();
++    });
++
++    it('resumes from the recorded progress after a retry', async () => {
++      const total = IMPORT_BATCH_SIZE + 10;
++      repo.findOneBy.mockResolvedValue(
++        makeImport({ items: itemsOf(total), total, processed: IMPORT_BATCH_SIZE, status: ProductImportStatus.Processing }),
++      );
++
++      await service.run(IMPORT_ID);
++
++      expect(manager.update).toHaveBeenCalledTimes(1);
++      expect(manager.update).toHaveBeenCalledWith(
++        ProductImport,
++        { id: IMPORT_ID, status: ProductImportStatus.Processing, processed: IMPORT_BATCH_SIZE },
++        { processed: total },
++      );
++      const [, params] = manager.query.mock.calls[0] as [string, unknown[][]];
++      expect(params[0]).toEqual(itemsOf(total).slice(IMPORT_BATCH_SIZE).map((i) => i.sku));
++    });
++
++    it('throws ConflictError when another worker changed the progress', async () => {
++      repo.findOneBy.mockResolvedValue(makeImport());
++      manager.update.mockResolvedValue({ affected: 0, raw: [], generatedMaps: [] });
++
++      await expect(service.run(IMPORT_ID)).rejects.toBeInstanceOf(ConflictError);
++      expect(manager.query).not.toHaveBeenCalled();
++    });
++
++    it('throws NotFoundError for a missing import', async () => {
++      repo.findOneBy.mockResolvedValue(null);
++
++      await expect(service.run(IMPORT_ID)).rejects.toBeInstanceOf(NotFoundError);
++    });
++
++    it('keeps the last item for a repeated SKU and sorts by SKU', async () => {
++      const items: ProductImportItem[] = [
++        { sku: 'B-1', name: 'first', priceCents: 1, stock: 1 },
++        { sku: 'A-1', name: 'a', priceCents: 2, stock: 2 },
++        { sku: 'B-1', name: 'second', priceCents: 3, stock: 3 },
++      ];
++      repo.findOneBy.mockResolvedValue(makeImport({ items, total: items.length }));
++
++      await service.run(IMPORT_ID);
++
++      const [, params] = manager.query.mock.calls[0] as [string, unknown[][]];
++      expect(params).toEqual([['A-1', 'B-1'], ['a', 'second'], [2, 3], [2, 3]]);
++    });
++
++    it('keeps existing stock for items without stock', async () => {
++      const items: ProductImportItem[] = [
++        { sku: 'A-1', name: 'a', priceCents: 2, stock: 5 },
++        { sku: 'B-1', name: 'b', priceCents: 3 },
++      ];
++      repo.findOneBy.mockResolvedValue(makeImport({ items, total: items.length }));
++
++      await service.run(IMPORT_ID);
++
++      expect(manager.query).toHaveBeenCalledTimes(2);
++      const [withoutStockSql, withoutStockParams] = manager.query.mock.calls[1] as [string, unknown[][]];
++      expect(withoutStockParams).toEqual([['B-1'], ['b'], [3]]);
++      expect(withoutStockSql).not.toContain('"stock" = EXCLUDED');
++    });
++  });
++
++  describe('markFailed', () => {
++    it('marks only unfinished imports as failed', async () => {
++      await service.markFailed(IMPORT_ID, 'boom');
++
++      expect(qb.set).toHaveBeenCalledWith({ status: ProductImportStatus.Failed, error: 'boom' });
++      expect(qb.where).toHaveBeenCalledWith(expect.stringContaining('status IN'), {
++        id: IMPORT_ID,
++        statuses: [ProductImportStatus.Pending, ProductImportStatus.Processing],
++      });
++    });
++  });
++});
+diff --git a/src/modules/products/product-imports.service.ts b/src/modules/products/product-imports.service.ts
+new file mode 100644
+index 0000000..1f2a045
+--- /dev/null
++++ b/src/modules/products/product-imports.service.ts
+@@ -0,0 +1,155 @@
++import { InjectQueue } from '@nestjs/bullmq';
++import { Injectable, Logger } from '@nestjs/common';
++import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
++import type { Queue } from 'bullmq';
++import { DataSource, EntityManager, Repository } from 'typeorm';
++import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
++import { ProductImportAcceptedDto, ProductImportStatusDto, StartProductImportDto } from './dto/product-import.dto';
++import { ProductImport, ProductImportItem, ProductImportStatus } from './product-import.entity';
++import { PRODUCT_IMPORTS_QUEUE, ProductImportJob, productImportJobId, type RunProductImportJobData } from './product-imports.queue';
++
++/** Items written per transaction. Keeps locks short and lets a retry resume near where it stopped. */
++export const IMPORT_BATCH_SIZE = 500;
++
++@Injectable()
++export class ProductImportsService {
++  private readonly logger = new Logger(ProductImportsService.name);
++
++  constructor(
++    @InjectDataSource() private readonly dataSource: DataSource,
++    @InjectRepository(ProductImport) private readonly imports: Repository<ProductImport>,
++    @InjectQueue(PRODUCT_IMPORTS_QUEUE) private readonly queue: Queue<RunProductImportJobData>,
++  ) {}
++
++  /** Stores the import (once per importId) and enqueues the background job. */
++  async start(dto: StartProductImportDto): Promise<ProductImportAcceptedDto> {
++    const items: ProductImportItem[] = dto.items.map((i) => ({ sku: i.sku, name: i.name, priceCents: i.priceCents, stock: i.stock }));
++
++    // ON CONFLICT DO NOTHING: a repeated or concurrent request with the same id keeps the first import.
++    await this.imports
++      .createQueryBuilder()
++      .insert()
++      .into(ProductImport)
++      .values({ id: dto.importId, status: ProductImportStatus.Pending, total: items.length, processed: 0, items })
++      .orIgnore()
++      .execute();
++
++    const current = await this.imports.findOne({ where: { id: dto.importId }, select: { id: true, status: true } });
++    // Enqueue after the row is committed. Re-adding while still pending is safe (same jobId) and
++    // covers a crash between the insert and the enqueue of the first request.
++    if (current?.status === ProductImportStatus.Pending) {
++      await this.queue.add(ProductImportJob.Run, { importId: dto.importId }, { jobId: productImportJobId(dto.importId) });
++    }
++
++    return { importId: dto.importId };
++  }
++
++  async getStatus(importId: string): Promise<ProductImportStatusDto> {
++    const found = await this.imports.findOne({
++      where: { id: importId },
++      select: { id: true, status: true, total: true, processed: true },
++    });
++    if (!found) throw new NotFoundError('Product import', importId);
++    return ProductImportStatusDto.from(found);
++  }
++
++  /**
++   * Runs the import. Idempotent: a completed or failed import is left alone, and a retried
++   * run resumes from `processed`. Each batch and its progress update commit together.
++   */
++  async run(importId: string): Promise<void> {
++    const found = await this.imports.findOneBy({ id: importId });
++    if (!found) throw new NotFoundError('Product import', importId);
++    if (found.status === ProductImportStatus.Completed || found.status === ProductImportStatus.Failed) return;
++
++    if (found.status === ProductImportStatus.Pending) {
++      await this.imports.update({ id: importId, status: ProductImportStatus.Pending }, { status: ProductImportStatus.Processing });
++    }
++
++    let processed = found.processed;
++    while (processed < found.total) {
++      const from = processed;
++      const batch = found.items.slice(from, from + IMPORT_BATCH_SIZE);
++      await this.dataSource.transaction(async (manager) => {
++        // Conditional update first: it locks the import row, so two workers cannot write the same batch.
++        const claimed = await manager.update(
++          ProductImport,
++          { id: importId, status: ProductImportStatus.Processing, processed: from },
++          { processed: from + batch.length },
++        );
++        if (!claimed.affected) {
++          throw new ConflictError('Product import progress changed while running', { importId, processed: from });
++        }
++        await this.upsertProducts(manager, batch);
++      });
++      processed = from + batch.length;
++    }
++
++    await this.imports
++      .createQueryBuilder()
++      .update(ProductImport)
++      .set({ status: ProductImportStatus.Completed, items: () => `'[]'::jsonb` })
++      .where('id = :id AND status = :status', { id: importId, status: ProductImportStatus.Processing })
++      .execute();
++    this.logger.log({ importId, total: found.total }, 'Product import completed');
++  }
++
++  /** Called when the job has used all its attempts. */
++  async markFailed(importId: string, reason: string): Promise<void> {
++    await this.imports
++      .createQueryBuilder()
++      .update(ProductImport)
++      .set({ status: ProductImportStatus.Failed, error: reason.slice(0, 500) })
++      .where('id = :id AND status IN (:...statuses)', {
++        id: importId,
++        statuses: [ProductImportStatus.Pending, ProductImportStatus.Processing],
++      })
++      .execute();
++  }
++
++  /**
++   * Inserts new SKUs and updates name, price and stock of existing ones.
++   * Rows are written in SKU order so concurrent batches lock rows in the same order.
++   * An item without `stock` keeps the existing stock (new products start at 0).
++   */
++  private async upsertProducts(manager: EntityManager, batch: ProductImportItem[]): Promise<void> {
++    // The same SKU twice in one statement is an error in Postgres; the last occurrence wins.
++    const bySku = new Map<string, ProductImportItem>();
++    for (const item of batch) bySku.set(item.sku, item);
++    const items = [...bySku.values()].sort((a, b) => (a.sku < b.sku ? -1 : a.sku > b.sku ? 1 : 0));
++
++    const withStock = items.filter((i) => i.stock !== undefined && i.stock !== null);
++    const withoutStock = items.filter((i) => i.stock === undefined || i.stock === null);
++
++    if (withStock.length > 0) {
++      await manager.query(
++        `INSERT INTO "products" ("sku", "name", "price_cents", "stock", "version")
++         SELECT t.sku, t.name, t.price_cents, t.stock, 1
++         FROM unnest($1::varchar[], $2::varchar[], $3::int[], $4::int[]) AS t(sku, name, price_cents, stock)
++         ORDER BY t.sku
++         ON CONFLICT ("sku") DO UPDATE SET
++           "name" = EXCLUDED."name",
++           "price_cents" = EXCLUDED."price_cents",
++           "stock" = EXCLUDED."stock",
++           "version" = "products"."version" + 1,
++           "updated_at" = now()`,
++        [withStock.map((i) => i.sku), withStock.map((i) => i.name), withStock.map((i) => i.priceCents), withStock.map((i) => i.stock)],
++      );
++    }
++
++    if (withoutStock.length > 0) {
++      await manager.query(
++        `INSERT INTO "products" ("sku", "name", "price_cents", "stock", "version")
++         SELECT t.sku, t.name, t.price_cents, 0, 1
++         FROM unnest($1::varchar[], $2::varchar[], $3::int[]) AS t(sku, name, price_cents)
++         ORDER BY t.sku
++         ON CONFLICT ("sku") DO UPDATE SET
++           "name" = EXCLUDED."name",
++           "price_cents" = EXCLUDED."price_cents",
++           "version" = "products"."version" + 1,
++           "updated_at" = now()`,
++        [withoutStock.map((i) => i.sku), withoutStock.map((i) => i.name), withoutStock.map((i) => i.priceCents)],
++      );
++    }
++  }
++}
+diff --git a/src/modules/products/products.module.ts b/src/modules/products/products.module.ts
+index a63d946..992b88c 100644
+--- a/src/modules/products/products.module.ts
++++ b/src/modules/products/products.module.ts
+@@ -1,13 +1,19 @@
++import { BullModule } from '@nestjs/bullmq';
+ import { Module } from '@nestjs/common';
+ import { TypeOrmModule } from '@nestjs/typeorm';
++import { ProductImport } from './product-import.entity';
++import { ProductImportsController } from './product-imports.controller';
++import { ProductImportsProcessor } from './product-imports.processor';
++import { PRODUCT_IMPORTS_QUEUE } from './product-imports.queue';
++import { ProductImportsService } from './product-imports.service';
+ import { Product } from './product.entity';
+ import { ProductsController } from './products.controller';
+ import { ProductsService } from './products.service';
+ 
+ @Module({
+-  imports: [TypeOrmModule.forFeature([Product])],
+-  controllers: [ProductsController],
+-  providers: [ProductsService],
++  imports: [TypeOrmModule.forFeature([Product, ProductImport]), BullModule.registerQueue({ name: PRODUCT_IMPORTS_QUEUE })],
++  controllers: [ProductsController, ProductImportsController],
++  providers: [ProductsService, ProductImportsService, ProductImportsProcessor],
+   exports: [ProductsService],
+ })
+ export class ProductsModule {}
+diff --git a/test/product-import.e2e-spec.ts b/test/product-import.e2e-spec.ts
+new file mode 100644
+index 0000000..c36beb2
+--- /dev/null
++++ b/test/product-import.e2e-spec.ts
+@@ -0,0 +1,161 @@
++import { randomUUID } from 'node:crypto';
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface ImportItem {
++  sku: string;
++  name: string;
++  priceCents: number;
++  stock?: number;
++}
++
++interface ImportStatusBody {
++  importId: string;
++  status: string;
++  total: number;
++  processed: number;
++}
++
++interface ProductRow {
++  sku: string;
++  name: string;
++  price_cents: number;
++  stock: number;
++  version: number;
++}
++
++describe('Bulk product import (e2e)', () => {
++  let ctx: TestContext;
++  let adminToken: string;
++  let customerToken: string;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    adminToken = await ctx.login('import-admin@example.com', Role.Admin);
++    customerToken = await ctx.login('import-customer@example.com');
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const postImport = (importId: string, items: ImportItem[], token = adminToken) =>
++    ctx.http().post('/admin/products/import').set('Authorization', `Bearer ${token}`).send({ importId, items });
++
++  const getStatus = (importId: string) =>
++    ctx.http().get(`/admin/products/import/${importId}`).set('Authorization', `Bearer ${adminToken}`);
++
++  const waitForFinish = async (importId: string): Promise<ImportStatusBody> => {
++    const deadline = Date.now() + 15_000;
++    let body = (await getStatus(importId).expect(200)).body as ImportStatusBody;
++    while ((body.status === 'pending' || body.status === 'processing') && Date.now() < deadline) {
++      await new Promise((r) => setTimeout(r, 100));
++      body = (await getStatus(importId).expect(200)).body as ImportStatusBody;
++    }
++    return body;
++  };
++
++  const productBySku = async (sku: string): Promise<ProductRow | undefined> => {
++    const rows: ProductRow[] = await ctx.dataSource.query(
++      `SELECT sku, name, price_cents, stock, version FROM products WHERE sku = $1`,
++      [sku],
++    );
++    return rows[0];
++  };
++
++  it('creates new products and updates existing SKUs in the background', async () => {
++    await ctx
++      .http()
++      .post('/products')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ sku: 'IMP-EXIST', name: 'Old name', priceCents: 100, stock: 1 })
++      .expect(201);
++    const importId = randomUUID();
++
++    const res = await postImport(importId, [
++      { sku: 'IMP-EXIST', name: 'New name', priceCents: 250, stock: 9 },
++      { sku: 'IMP-NEW-1', name: 'New one', priceCents: 300, stock: 4 },
++      { sku: 'IMP-NEW-2', name: 'New two', priceCents: 400 },
++    ]).expect(202);
++
++    expect(res.body).toEqual({ importId });
++    const status = await waitForFinish(importId);
++    expect(status).toEqual({ importId, status: 'completed', total: 3, processed: 3 });
++    expect(await productBySku('IMP-EXIST')).toMatchObject({ name: 'New name', price_cents: 250, stock: 9, version: 2 });
++    expect(await productBySku('IMP-NEW-1')).toMatchObject({ name: 'New one', price_cents: 300, stock: 4 });
++    expect(await productBySku('IMP-NEW-2')).toMatchObject({ name: 'New two', price_cents: 400, stock: 0 });
++  });
++
++  it('does not import twice when the same importId is posted again', async () => {
++    const importId = randomUUID();
++    await postImport(importId, [{ sku: 'IMP-TWICE', name: 'First', priceCents: 100, stock: 5 }]).expect(202);
++    await waitForFinish(importId);
++
++    const again = await postImport(importId, [{ sku: 'IMP-TWICE', name: 'Second', priceCents: 999, stock: 1 }]).expect(202);
++
++    expect(again.body).toEqual({ importId });
++    await new Promise((r) => setTimeout(r, 300));
++    expect(await waitForFinish(importId)).toEqual({ importId, status: 'completed', total: 1, processed: 1 });
++    expect(await productBySku('IMP-TWICE')).toMatchObject({ name: 'First', price_cents: 100, stock: 5, version: 1 });
++  });
++
++  it('imports 5,000 items', async () => {
++    const importId = randomUUID();
++    const items = Array.from({ length: 5_000 }, (_, i) => ({
++      sku: `BULK-${String(i).padStart(5, '0')}`,
++      name: `Bulk product ${i}`,
++      priceCents: 1_000 + i,
++      stock: i % 50,
++    }));
++
++    await postImport(importId, items).expect(202);
++
++    expect(await waitForFinish(importId)).toEqual({ importId, status: 'completed', total: 5_000, processed: 5_000 });
++    const [{ count }] = await ctx.dataSource.query<[{ count: number }]>(
++      `SELECT count(*)::int AS count FROM products WHERE sku LIKE 'BULK-%'`,
++    );
++    expect(count).toBe(5_000);
++    expect(await productBySku('BULK-04999')).toMatchObject({ price_cents: 5_999, stock: 49 });
++  });
++
++  it('rejects more than 5,000 items', async () => {
++    const items = Array.from({ length: 5_001 }, (_, i) => ({ sku: `TOO-${i}`, name: 'x', priceCents: 1 }));
++
++    const res = await postImport(randomUUID(), items).expect(400);
++
++    expect(res.body).toMatchObject({ statusCode: 400, code: 'VALIDATION_FAILED' });
++  });
++
++  it('validates items with the same rules as POST /products', async () => {
++    const res = await postImport(randomUUID(), [{ sku: 'bad sku', name: '', priceCents: -1 }]).expect(400);
++
++    expect(res.body).toMatchObject({ statusCode: 400, code: 'VALIDATION_FAILED' });
++    expect(res.body.details).toEqual(
++      expect.arrayContaining([expect.stringContaining('sku'), expect.stringContaining('name'), expect.stringContaining('priceCents')]),
++    );
++  });
++
++  it('rejects an importId that is not a UUID and unknown fields', async () => {
++    await postImport('not-a-uuid', [{ sku: 'OK-1', name: 'ok', priceCents: 1 }]).expect(400);
++    const res = await ctx
++      .http()
++      .post('/admin/products/import')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ importId: randomUUID(), items: [{ sku: 'OK-1', name: 'ok', priceCents: 1, isActive: false }] })
++      .expect(400);
++    expect(res.body.code).toBe('VALIDATION_FAILED');
++  });
++
++  it('returns 404 for an unknown importId', async () => {
++    const res = await getStatus(randomUUID()).expect(404);
++
++    expect(res.body).toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
++  });
++
++  it('allows only admins', async () => {
++    const importId = randomUUID();
++    await postImport(importId, [{ sku: 'IMP-AUTH', name: 'x', priceCents: 1 }], customerToken).expect(403);
++    await ctx.http().post('/admin/products/import').send({ importId, items: [] }).expect(401);
++    await ctx.http().get(`/admin/products/import/${importId}`).set('Authorization', `Bearer ${customerToken}`).expect(403);
++  });
++});

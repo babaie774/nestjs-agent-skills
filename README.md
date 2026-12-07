@@ -142,6 +142,35 @@ scripts. Details and method: [benchmark/README.md](benchmark/README.md).
 One run per task is a small sample. Raw scores, prompts and every diff are in
 [benchmark/results/20261206-subagents](benchmark/results/20261206-subagents).
 
+### Round 2: harder tasks on a messier codebase
+
+To give the skills a harder test, I added 5 harder tasks: a zero-downtime column rename, a webhook with
+retries, refresh-token rotation with reuse detection, WebSocket events across several app
+instances, and a 3,000-item background import. They start from a "legacy" version of the
+app with no unit tests, no cache helper, HTTP errors thrown from services, and a job queued
+inside a transaction. That gives the agent fewer good examples to copy.
+
+| Metric | Without skills | With skills |
+|---|---|---|
+| Hidden acceptance tests passed | 100% (18/18) | 100% (18/18) |
+| Typecheck / lint errors / migrations in sync | 100% / 0 / 100% | 100% / 0 / 100% |
+| New string-built log lines | **10** | **0** |
+| Unit tests added (total) | 55 | **67** (+22%) |
+| E2E tests added (total) | 36 | 39 |
+| Agent time (avg per task) | **2.3 min** | 5.7 min |
+| Agent tokens (avg per task) | **74k** | 90k |
+
+The result is the same as round 1. Correctness was equal again: both versions passed every
+hidden test, including the multi-instance and concurrency checks. The skills improved code
+hygiene and tests, and they cost time. One thing the numbers don't show: in the webhook task,
+the skills run also fixed the legacy bug (a job queued inside the transaction). The run
+without skills noticed it but left it. Data:
+[benchmark/results/20261207-legacy-hard](benchmark/results/20261207-legacy-hard).
+
+**Bottom line:** with a strong model, these skills don't make the agent pass more tests. They
+make it write code closer to what a senior reviewer expects: safe migrations, structured logs,
+more unit tests and fixed side effects. The cost is roughly 2x the time.
+
 ## Contributing
 
 Issues and pull requests are welcome, especially:

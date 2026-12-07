@@ -41,6 +41,15 @@ The question: **does a coding agent write better NestJS code when these skills a
 | 08 | Rate limit order creation | Redis counters that work across instances |
 | 09 | Soft-delete products | cache invalidation, 404 rules |
 | 10 | Coupon codes | concurrency: never exceed `maxUses` |
+| 11 | Rename product `name` to `title` without downtime | expand/contract, triggers or dual writes, old app version keeps working |
+| 12 | Order webhook with retries | queue after commit, backoff, never block the request |
+| 13 | Refresh tokens with rotation | hashed storage, reuse detection, family revocation |
+| 14 | Admin announcements on every app instance | socket.io Redis adapter, two real app instances |
+| 15 | Bulk product import (3,000 items) | background batches, idempotent import id, body size limit |
+
+Tasks 11–15 start from a messier "legacy" version of the app (`fixtures/legacy.patch`, applied by
+`run.sh` when the task file says `start: legacy`). It has no unit tests and no cache helper, it
+returns entities and throws HTTP errors from services, and it queues a job inside a transaction.
 
 ## Run it
 
@@ -59,7 +68,8 @@ cannot read the skills by accident.
 
 ## Results (December 2026)
 
-[results/20261206-subagents/results.md](results/20261206-subagents/results.md) has the full table and per-task numbers.
+Round 1 (tasks 01–10, clean app): [results/20261206-subagents/results.md](results/20261206-subagents/results.md).
+Round 2 (tasks 11–15, legacy app): [results/20261207-legacy-hard/results.md](results/20261207-legacy-hard/results.md).
 The same folder has each run's score JSON, the agent's usage, the code diff it produced,
 and example prompts for both modes.
 
@@ -73,12 +83,13 @@ How this run was done:
   said to read a matching SKILL.md first. This mirrors how Claude Code shows installed skills
   to the model. The baseline prompt had no skills section.
 - Scoring was done afterwards with `score.mjs` and `report.mjs`, exactly as `run.sh` does.
-- "Review issues" counts include 2–3 files of the starting app that already had no unit test.
+- "Review issues" counts include files of the starting app that already had no unit test (2–3 in round 1, 5–7 in round 2). The legacy app also starts with 2 logging warnings per run.
+- For round 2 the unit-test baseline is 0 and the e2e baseline is 15 (`BASE_UNIT=0 BASE_E2E=15 node report.mjs ...`).
 - No run was repeated or removed.
 
 ## Limits
 
-- Agents are not deterministic. The December 2026 run used 1 run per task and mode; use `RUNS=3` or more before drawing strong conclusions.
+- Agents are not deterministic. The December 2026 runs used 1 run per task and mode; use `RUNS=3` or more before drawing strong conclusions.
 - The example app already shows good patterns, so the baseline is a strong one. The skills
   must add value on top of a clean codebase, not only on top of a messy one.
 - The hidden tests check behavior, not code style. Style and structure show up in lint and

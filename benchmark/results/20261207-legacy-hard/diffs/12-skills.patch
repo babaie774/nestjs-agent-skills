@@ -1,0 +1,720 @@
+diff --git a/.env.example b/.env.example
+index 4afef4b..307208f 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,3 +8,5 @@ OTP_TTL_SECONDS=300
+ LOG_LEVEL=info
+ OTEL_ENABLED=false
+ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
++# Optional. POST order.created webhooks here (retried with backoff).
++# ORDER_WEBHOOK_URL=https://partner.example.com/webhooks/orders
+diff --git a/src/config/env.validation.ts b/src/config/env.validation.ts
+index 16c9683..764363f 100644
+--- a/src/config/env.validation.ts
++++ b/src/config/env.validation.ts
+@@ -45,6 +45,11 @@ export class Env {
+   @IsOptional()
+   @IsUrl({ require_tld: false })
+   OTEL_EXPORTER_OTLP_ENDPOINT?: string;
++
++  /** Partner endpoint for order webhooks. Optional: no webhooks when unset. */
++  @IsOptional()
++  @IsUrl({ require_tld: false, require_protocol: true, protocols: ['http', 'https'] })
++  ORDER_WEBHOOK_URL?: string;
+ }
+ 
+ export function validateEnv(raw: Record<string, unknown>): Env {
+diff --git a/src/modules/orders/order-webhook.client.spec.ts b/src/modules/orders/order-webhook.client.spec.ts
+new file mode 100644
+index 0000000..20f7100
+--- /dev/null
++++ b/src/modules/orders/order-webhook.client.spec.ts
+@@ -0,0 +1,41 @@
++import { OrderWebhookClient, WebhookDeliveryError } from './order-webhook.client';
++
++const URL = 'https://partner.test/hooks';
++const BODY = { event: 'order.created' as const, orderId: 'order-1', totalCents: 123 };
++
++describe('OrderWebhookClient', () => {
++  let fetchMock: jest.SpyInstance;
++
++  beforeEach(() => {
++    fetchMock = jest.spyOn(globalThis, 'fetch');
++  });
++
++  afterEach(() => {
++    fetchMock.mockRestore();
++  });
++
++  it('POSTs the JSON body with the X-Event-Id header', async () => {
++    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
++
++    await new OrderWebhookClient().post(URL, BODY, 'order-1', 1000);
++
++    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
++    expect(url).toBe(URL);
++    expect(init.method).toBe('POST');
++    expect(init.headers).toMatchObject({ 'Content-Type': 'application/json', 'X-Event-Id': 'order-1' });
++    expect(JSON.parse(init.body as string)).toEqual(BODY);
++    expect(init.signal).toBeInstanceOf(AbortSignal);
++  });
++
++  it.each([500, 503, 404, 302])('throws on HTTP %i', async (status) => {
++    fetchMock.mockResolvedValue(new Response(null, { status }));
++
++    await expect(new OrderWebhookClient().post(URL, BODY, 'order-1', 1000)).rejects.toEqual(new WebhookDeliveryError(status));
++  });
++
++  it('throws on network errors', async () => {
++    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
++
++    await expect(new OrderWebhookClient().post(URL, BODY, 'order-1', 1000)).rejects.toThrow('fetch failed');
++  });
++});
+diff --git a/src/modules/orders/order-webhook.client.ts b/src/modules/orders/order-webhook.client.ts
+new file mode 100644
+index 0000000..4d15530
+--- /dev/null
++++ b/src/modules/orders/order-webhook.client.ts
+@@ -0,0 +1,33 @@
++import { Injectable } from '@nestjs/common';
++
++export interface OrderCreatedWebhookBody {
++  event: 'order.created';
++  orderId: string;
++  totalCents: number;
++}
++
++export class WebhookDeliveryError extends Error {
++  constructor(readonly status: number) {
++    super(`Webhook endpoint responded with HTTP ${status}`);
++    this.name = 'WebhookDeliveryError';
++  }
++}
++
++/** Thin HTTP wrapper so the processor can be unit-tested without a network. */
++@Injectable()
++export class OrderWebhookClient {
++  /** Resolves on a 2xx response. Throws on network errors, timeouts and any other status. */
++  async post(url: string, body: OrderCreatedWebhookBody, eventId: string, timeoutMs: number): Promise<void> {
++    const res = await fetch(url, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json', 'X-Event-Id': eventId },
++      body: JSON.stringify(body),
++      // A redirect is not a successful delivery; do not silently turn the POST into a GET.
++      redirect: 'manual',
++      signal: AbortSignal.timeout(timeoutMs),
++    });
++    // We do not use the response body; release the connection.
++    await res.body?.cancel();
++    if (res.status < 200 || res.status > 299) throw new WebhookDeliveryError(res.status);
++  }
++}
+diff --git a/src/modules/orders/order-webhook.options.ts b/src/modules/orders/order-webhook.options.ts
+new file mode 100644
+index 0000000..00630ca
+--- /dev/null
++++ b/src/modules/orders/order-webhook.options.ts
+@@ -0,0 +1,27 @@
++import type { FactoryProvider } from '@nestjs/common';
++import { ConfigService } from '@nestjs/config';
++import type { Env } from '../../config/env.validation';
++
++export const ORDER_WEBHOOK_OPTIONS = Symbol('ORDER_WEBHOOK_OPTIONS');
++
++export interface OrderWebhookOptions {
++  /** Partner endpoint. No webhooks are sent when it is not set. */
++  url?: string;
++  /** Per-request timeout, so a hanging partner does not block a worker slot. */
++  timeoutMs: number;
++  attempts: number;
++  /** First retry delay; BullMQ doubles it on each attempt. */
++  backoffDelayMs: number;
++}
++
++export const orderWebhookOptionsProvider: FactoryProvider<OrderWebhookOptions> = {
++  provide: ORDER_WEBHOOK_OPTIONS,
++  inject: [ConfigService],
++  // 8 attempts with 5s exponential backoff: retries over ~10 minutes of partner downtime.
++  useFactory: (config: ConfigService<Env, true>) => ({
++    url: config.get('ORDER_WEBHOOK_URL', { infer: true }) || undefined,
++    timeoutMs: 10_000,
++    attempts: 8,
++    backoffDelayMs: 5_000,
++  }),
++};
+diff --git a/src/modules/orders/order-webhook.processor.spec.ts b/src/modules/orders/order-webhook.processor.spec.ts
+new file mode 100644
+index 0000000..33e5b8f
+--- /dev/null
++++ b/src/modules/orders/order-webhook.processor.spec.ts
+@@ -0,0 +1,78 @@
++import { type Job, UnrecoverableError } from 'bullmq';
++import type { Repository } from 'typeorm';
++import { type Order, OrderStatus } from './order.entity';
++import type { OrderWebhookClient } from './order-webhook.client';
++import type { OrderWebhookOptions } from './order-webhook.options';
++import { OrderWebhookProcessor } from './order-webhook.processor';
++import { OrderWebhookJob, type OrderWebhookJobData } from './orders.queue';
++
++const ORDER_ID = '0b7c3a52-5a8e-4d43-9a8b-2f8a6c1d9e01';
++const URL = 'https://partner.test/hooks';
++
++function makeJob(name: string = OrderWebhookJob.OrderCreated): Job<OrderWebhookJobData> {
++  return { id: `order-created-${ORDER_ID}`, name, data: { orderId: ORDER_ID }, attemptsMade: 0, opts: { attempts: 8 } } as Job<OrderWebhookJobData>;
++}
++
++function setup(options: Partial<OrderWebhookOptions> = {}, order: Partial<Order> | null = { id: ORDER_ID, totalCents: 2400, status: OrderStatus.Pending }) {
++  const orders: jest.Mocked<Pick<Repository<Order>, 'findOneBy'>> = { findOneBy: jest.fn().mockResolvedValue(order) };
++  const client: jest.Mocked<Pick<OrderWebhookClient, 'post'>> = { post: jest.fn().mockResolvedValue(undefined) };
++  const processor = new OrderWebhookProcessor(orders, client, {
++    url: URL,
++    timeoutMs: 1000,
++    attempts: 8,
++    backoffDelayMs: 10,
++    ...options,
++  });
++  return { processor, orders, client };
++}
++
++describe('OrderWebhookProcessor', () => {
++  it('posts order.created with the order id as event id', async () => {
++    const { processor, client } = setup();
++
++    await processor.process(makeJob());
++
++    expect(client.post).toHaveBeenCalledWith(URL, { event: 'order.created', orderId: ORDER_ID, totalCents: 2400 }, ORDER_ID, 1000);
++  });
++
++  it('sends the same event id when the job runs twice, so the partner can drop the duplicate', async () => {
++    const { processor, client } = setup();
++
++    await processor.process(makeJob());
++    await processor.process(makeJob());
++
++    expect(client.post).toHaveBeenCalledTimes(2);
++    expect(client.post.mock.calls[0][2]).toBe(client.post.mock.calls[1][2]);
++  });
++
++  it('rethrows delivery errors so BullMQ retries with backoff', async () => {
++    const { processor, client } = setup();
++    client.post.mockRejectedValue(new Error('ECONNREFUSED'));
++
++    await expect(processor.process(makeJob())).rejects.toThrow('ECONNREFUSED');
++    await expect(processor.process(makeJob())).rejects.not.toBeInstanceOf(UnrecoverableError);
++  });
++
++  it('does nothing when no webhook URL is configured', async () => {
++    const { processor, client, orders } = setup({ url: undefined });
++
++    await processor.process(makeJob());
++
++    expect(orders.findOneBy).not.toHaveBeenCalled();
++    expect(client.post).not.toHaveBeenCalled();
++  });
++
++  it('fails permanently when the order does not exist', async () => {
++    const { processor, client } = setup({}, null);
++
++    await expect(processor.process(makeJob())).rejects.toBeInstanceOf(UnrecoverableError);
++    expect(client.post).not.toHaveBeenCalled();
++  });
++
++  it('fails permanently for an unknown job name', async () => {
++    const { processor, client } = setup();
++
++    await expect(processor.process(makeJob('order.unknown'))).rejects.toBeInstanceOf(UnrecoverableError);
++    expect(client.post).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/orders/order-webhook.processor.ts b/src/modules/orders/order-webhook.processor.ts
+new file mode 100644
+index 0000000..1ebaa8a
+--- /dev/null
++++ b/src/modules/orders/order-webhook.processor.ts
+@@ -0,0 +1,55 @@
++import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
++import { Inject, Logger } from '@nestjs/common';
++import { InjectRepository } from '@nestjs/typeorm';
++import { Job, UnrecoverableError } from 'bullmq';
++import { Repository } from 'typeorm';
++import { Order } from './order.entity';
++import { OrderWebhookClient } from './order-webhook.client';
++import { ORDER_WEBHOOK_OPTIONS, type OrderWebhookOptions } from './order-webhook.options';
++import { ORDER_WEBHOOKS_QUEUE, OrderWebhookJob, type OrderWebhookJobData } from './orders.queue';
++
++/**
++ * Delivers order webhooks. A job can run more than once (retry, stalled worker); the partner
++ * drops duplicates by the X-Event-Id header, so re-sending is safe.
++ */
++@Processor(ORDER_WEBHOOKS_QUEUE, { concurrency: 5 })
++export class OrderWebhookProcessor extends WorkerHost {
++  private readonly logger = new Logger(OrderWebhookProcessor.name);
++
++  constructor(
++    @InjectRepository(Order) private readonly orders: Pick<Repository<Order>, 'findOneBy'>,
++    private readonly client: OrderWebhookClient,
++    @Inject(ORDER_WEBHOOK_OPTIONS) private readonly options: OrderWebhookOptions,
++  ) {
++    super();
++  }
++
++  async process(job: Job<OrderWebhookJobData>): Promise<void> {
++    if (job.name !== (OrderWebhookJob.OrderCreated as string)) throw new UnrecoverableError(`Unknown job ${job.name}`);
++    // The URL was removed after the job was queued: nothing to deliver.
++    if (!this.options.url) return;
++
++    const order = await this.orders.findOneBy({ id: job.data.orderId });
++    if (!order) throw new UnrecoverableError(`Order ${job.data.orderId} not found`);
++
++    // Network errors, timeouts and non-2xx responses throw, and BullMQ retries with backoff.
++    await this.client.post(
++      this.options.url,
++      { event: 'order.created', orderId: order.id, totalCents: order.totalCents },
++      order.id,
++      this.options.timeoutMs,
++    );
++    this.logger.log({ orderId: order.id, jobId: job.id, attempt: job.attemptsMade + 1 }, 'Order webhook delivered');
++  }
++
++  @OnWorkerEvent('failed')
++  onFailed(job: Job<OrderWebhookJobData> | undefined, err: Error): void {
++    if (!job) return;
++    const maxAttempts = job.opts.attempts ?? 1;
++    const final = err instanceof UnrecoverableError || job.attemptsMade >= maxAttempts;
++    const fields = { orderId: job.data.orderId, jobId: job.id, job: job.name, attemptsMade: job.attemptsMade, maxAttempts, final, error: err.message };
++    // A final failure stays in the failed set (removeOnFail) and can be retried with job.retry().
++    if (final) this.logger.error(fields, 'Order webhook failed permanently');
++    else this.logger.warn(fields, 'Order webhook attempt failed, will retry');
++  }
++}
+diff --git a/src/modules/orders/order-webhook.publisher.spec.ts b/src/modules/orders/order-webhook.publisher.spec.ts
+new file mode 100644
+index 0000000..24cdaa3
+--- /dev/null
++++ b/src/modules/orders/order-webhook.publisher.spec.ts
+@@ -0,0 +1,47 @@
++import type { Queue } from 'bullmq';
++import type { OrderWebhookOptions } from './order-webhook.options';
++import { OrderWebhookPublisher } from './order-webhook.publisher';
++import { OrderWebhookJob, type OrderWebhookJobData } from './orders.queue';
++
++const ORDER_ID = '0b7c3a52-5a8e-4d43-9a8b-2f8a6c1d9e01';
++
++function setup(options: Partial<OrderWebhookOptions> = {}) {
++  const queue: jest.Mocked<Pick<Queue<OrderWebhookJobData>, 'add'>> = { add: jest.fn().mockResolvedValue(undefined) };
++  const publisher = new OrderWebhookPublisher(queue as unknown as Queue<OrderWebhookJobData>, {
++    url: 'https://partner.test/hooks',
++    timeoutMs: 1000,
++    attempts: 8,
++    backoffDelayMs: 5000,
++    ...options,
++  });
++  return { publisher, queue };
++}
++
++describe('OrderWebhookPublisher', () => {
++  it('enqueues one job per order with retries and exponential backoff', async () => {
++    const { publisher, queue } = setup();
++
++    await publisher.orderCreated({ id: ORDER_ID });
++
++    expect(queue.add).toHaveBeenCalledWith(
++      OrderWebhookJob.OrderCreated,
++      { orderId: ORDER_ID },
++      { jobId: `order-created-${ORDER_ID}`, attempts: 8, backoff: { type: 'exponential', delay: 5000 } },
++    );
++  });
++
++  it('does not enqueue when no webhook URL is configured', async () => {
++    const { publisher, queue } = setup({ url: undefined });
++
++    await publisher.orderCreated({ id: ORDER_ID });
++
++    expect(queue.add).not.toHaveBeenCalled();
++  });
++
++  it('never throws when the queue is unavailable', async () => {
++    const { publisher, queue } = setup();
++    queue.add.mockRejectedValue(new Error('Redis down'));
++
++    await expect(publisher.orderCreated({ id: ORDER_ID })).resolves.toBeUndefined();
++  });
++});
+diff --git a/src/modules/orders/order-webhook.publisher.ts b/src/modules/orders/order-webhook.publisher.ts
+new file mode 100644
+index 0000000..be90a5e
+--- /dev/null
++++ b/src/modules/orders/order-webhook.publisher.ts
+@@ -0,0 +1,37 @@
++import { InjectQueue } from '@nestjs/bullmq';
++import { Inject, Injectable, Logger } from '@nestjs/common';
++import type { Queue } from 'bullmq';
++import type { Order } from './order.entity';
++import { ORDER_WEBHOOK_OPTIONS, type OrderWebhookOptions } from './order-webhook.options';
++import { ORDER_WEBHOOKS_QUEUE, OrderWebhookJob, type OrderWebhookJobData } from './orders.queue';
++
++@Injectable()
++export class OrderWebhookPublisher {
++  private readonly logger = new Logger(OrderWebhookPublisher.name);
++
++  constructor(
++    @InjectQueue(ORDER_WEBHOOKS_QUEUE) private readonly queue: Queue<OrderWebhookJobData>,
++    @Inject(ORDER_WEBHOOK_OPTIONS) private readonly options: OrderWebhookOptions,
++  ) {}
++
++  /**
++   * Call only after the order is committed. Never throws: a webhook problem must not fail
++   * order creation. The deterministic jobId stops a second job for the same order.
++   */
++  async orderCreated(order: Pick<Order, 'id'>): Promise<void> {
++    if (!this.options.url) return;
++    try {
++      await this.queue.add(
++        OrderWebhookJob.OrderCreated,
++        { orderId: order.id },
++        {
++          jobId: `order-created-${order.id}`,
++          attempts: this.options.attempts,
++          backoff: { type: 'exponential', delay: this.options.backoffDelayMs },
++        },
++      );
++    } catch (err) {
++      this.logger.error({ orderId: order.id, error: (err as Error).message }, 'Could not enqueue order webhook');
++    }
++  }
++}
+diff --git a/src/modules/orders/orders.module.ts b/src/modules/orders/orders.module.ts
+index 02c57b4..1d9867a 100644
+--- a/src/modules/orders/orders.module.ts
++++ b/src/modules/orders/orders.module.ts
+@@ -3,18 +3,29 @@ import { Module } from '@nestjs/common';
+ import { TypeOrmModule } from '@nestjs/typeorm';
+ import { NotificationsModule } from '../notifications/notifications.module';
+ import { Order, OrderItem } from './order.entity';
++import { OrderWebhookClient } from './order-webhook.client';
++import { orderWebhookOptionsProvider } from './order-webhook.options';
++import { OrderWebhookProcessor } from './order-webhook.processor';
++import { OrderWebhookPublisher } from './order-webhook.publisher';
+ import { OrdersController } from './orders.controller';
+ import { OrdersProcessor } from './orders.processor';
+-import { ORDERS_QUEUE } from './orders.queue';
++import { ORDER_WEBHOOKS_QUEUE, ORDERS_QUEUE } from './orders.queue';
+ import { OrdersService } from './orders.service';
+ 
+ @Module({
+   imports: [
+     TypeOrmModule.forFeature([Order, OrderItem]),
+-    BullModule.registerQueue({ name: ORDERS_QUEUE }),
++    BullModule.registerQueue({ name: ORDERS_QUEUE }, { name: ORDER_WEBHOOKS_QUEUE }),
+     NotificationsModule,
+   ],
+   controllers: [OrdersController],
+-  providers: [OrdersService, OrdersProcessor],
++  providers: [
++    OrdersService,
++    OrdersProcessor,
++    orderWebhookOptionsProvider,
++    OrderWebhookClient,
++    OrderWebhookPublisher,
++    OrderWebhookProcessor,
++  ],
+ })
+ export class OrdersModule {}
+diff --git a/src/modules/orders/orders.queue.ts b/src/modules/orders/orders.queue.ts
+index 5a47a6d..2d99a66 100644
+--- a/src/modules/orders/orders.queue.ts
++++ b/src/modules/orders/orders.queue.ts
+@@ -7,3 +7,14 @@ export enum OrderJob {
+ export interface ConfirmOrderJobData {
+   orderId: string;
+ }
++
++/** Separate queue so a slow or down partner never delays order confirmation jobs. */
++export const ORDER_WEBHOOKS_QUEUE = 'order-webhooks';
++
++export enum OrderWebhookJob {
++  OrderCreated = 'order.created',
++}
++
++export interface OrderWebhookJobData {
++  orderId: string;
++}
+diff --git a/src/modules/orders/orders.service.spec.ts b/src/modules/orders/orders.service.spec.ts
+new file mode 100644
+index 0000000..ab98686
+--- /dev/null
++++ b/src/modules/orders/orders.service.spec.ts
+@@ -0,0 +1,56 @@
++import { NotFoundException } from '@nestjs/common';
++import type { Queue } from 'bullmq';
++import type { DataSource, EntityManager, Repository } from 'typeorm';
++import { type Order, OrderStatus } from './order.entity';
++import type { OrderWebhookPublisher } from './order-webhook.publisher';
++import { type ConfirmOrderJobData, OrderJob } from './orders.queue';
++import { OrdersService } from './orders.service';
++
++const USER_ID = 'a3d5c1e2-1111-4c2b-9d0e-000000000001';
++const PRODUCT_ID = 'a3d5c1e2-2222-4c2b-9d0e-000000000002';
++const ORDER_ID = 'a3d5c1e2-3333-4c2b-9d0e-000000000003';
++
++function setup(products: Array<{ id: string; sku: string; stock: number; priceCents: number }>) {
++  const events: string[] = [];
++  const manager = {
++    getRepository: () => ({ find: jest.fn().mockResolvedValue(products) }),
++    create: jest.fn((_entity: unknown, data: object) => ({ ...data })),
++    save: jest.fn((entity: object) => Promise.resolve(Array.isArray(entity) ? entity : { ...entity, id: ORDER_ID, createdAt: new Date() })),
++  } as unknown as EntityManager;
++  const dataSource = {
++    transaction: jest.fn(async (work: (m: EntityManager) => Promise<unknown>) => {
++      const result = await work(manager);
++      events.push('commit');
++      return result;
++    }),
++  } as unknown as DataSource;
++  const orders = { findOne: jest.fn().mockResolvedValue(null) } as unknown as Repository<Order>;
++  const queue = { add: jest.fn(() => (events.push('confirm-job'), Promise.resolve())) };
++  const webhooks = { orderCreated: jest.fn(() => (events.push('webhook'), Promise.resolve())) };
++  const service = new OrdersService(dataSource, orders, queue as unknown as Queue<ConfirmOrderJobData>, webhooks as unknown as OrderWebhookPublisher);
++  return { service, queue, webhooks, events };
++}
++
++describe('OrdersService.create', () => {
++  it('enqueues the confirm job and the webhook only after the transaction commits', async () => {
++    const { service, queue, webhooks, events } = setup([{ id: PRODUCT_ID, sku: 'MUG-1', stock: 5, priceCents: 1200 }]);
++
++    const order = await service.create(USER_ID, 'key-00000001', { items: [{ productId: PRODUCT_ID, quantity: 2 }] });
++
++    expect(order).toMatchObject({ id: ORDER_ID, totalCents: 2400, status: OrderStatus.Pending });
++    expect(events).toEqual(['commit', 'confirm-job', 'webhook']);
++    expect(queue.add).toHaveBeenCalledWith(OrderJob.Confirm, { orderId: ORDER_ID }, { jobId: `confirm-${ORDER_ID}` });
++    expect(webhooks.orderCreated).toHaveBeenCalledWith(expect.objectContaining({ id: ORDER_ID, totalCents: 2400 }));
++  });
++
++  it('sends no webhook when the order is not saved', async () => {
++    const { service, queue, webhooks } = setup([]);
++
++    await expect(service.create(USER_ID, 'key-00000002', { items: [{ productId: PRODUCT_ID, quantity: 1 }] })).rejects.toBeInstanceOf(
++      NotFoundException,
++    );
++
++    expect(queue.add).not.toHaveBeenCalled();
++    expect(webhooks.orderCreated).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/orders/orders.service.ts b/src/modules/orders/orders.service.ts
+index 6749bec..856396b 100644
+--- a/src/modules/orders/orders.service.ts
++++ b/src/modules/orders/orders.service.ts
+@@ -7,6 +7,7 @@ import { PaginationQueryDto } from '../../common/pagination/pagination.dto';
+ import { Product } from '../products/product.entity';
+ import { CreateOrderDto, OrderResponseDto } from './dto/order.dto';
+ import { Order, OrderItem, OrderStatus } from './order.entity';
++import { OrderWebhookPublisher } from './order-webhook.publisher';
+ import { type ConfirmOrderJobData, OrderJob, ORDERS_QUEUE } from './orders.queue';
+ 
+ @Injectable()
+@@ -17,6 +18,7 @@ export class OrdersService {
+     @InjectDataSource() private readonly dataSource: DataSource,
+     @InjectRepository(Order) private readonly orders: Repository<Order>,
+     @InjectQueue(ORDERS_QUEUE) private readonly queue: Queue<ConfirmOrderJobData>,
++    private readonly webhooks: OrderWebhookPublisher,
+   ) {}
+ 
+   async create(userId: string, idempotencyKey: string, dto: CreateOrderDto): Promise<OrderResponseDto> {
+@@ -43,11 +45,13 @@ export class OrdersService {
+       }
+       await manager.save(products);
+ 
+-      const saved = await manager.save(manager.create(Order, { userId, idempotencyKey, totalCents, items, status: OrderStatus.Pending }));
+-      await this.queue.add(OrderJob.Confirm, { orderId: saved.id });
+-      return saved;
++      return manager.save(manager.create(Order, { userId, idempotencyKey, totalCents, items, status: OrderStatus.Pending }));
+     });
+ 
++    // Side effects only after commit: a rolled-back order must never produce a job or webhook.
++    await this.queue.add(OrderJob.Confirm, { orderId: order.id }, { jobId: `confirm-${order.id}` });
++    await this.webhooks.orderCreated(order);
++
+     this.logger.log(`Order ${order.id} created by ${userId} total ${order.totalCents}`);
+     return OrderResponseDto.from(order);
+   }
+diff --git a/test/order-webhooks.e2e-spec.ts b/test/order-webhooks.e2e-spec.ts
+new file mode 100644
+index 0000000..adcfbdf
+--- /dev/null
++++ b/test/order-webhooks.e2e-spec.ts
+@@ -0,0 +1,144 @@
++import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http';
++import type { AddressInfo } from 'node:net';
++import { ORDER_WEBHOOK_OPTIONS, type OrderWebhookOptions } from '../src/modules/orders/order-webhook.options';
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface ReceivedWebhook {
++  headers: IncomingHttpHeaders;
++  body: { event: string; orderId: string; totalCents: number };
++}
++
++/** Fake partner. `respond` decides how each request is answered. */
++class FakePartner {
++  readonly received: ReceivedWebhook[] = [];
++  /** Responses fully sent, so a test can wait until in-flight deliveries finish. */
++  answered = 0;
++  respond: (res: ServerResponse, attempt: number) => void = (res) => res.writeHead(200).end();
++  private readonly server: Server = createServer((req, res) => {
++    let raw = '';
++    req.on('data', (chunk: Buffer) => (raw += chunk.toString()));
++    req.on('end', () => {
++      this.received.push({ headers: req.headers, body: JSON.parse(raw) as ReceivedWebhook['body'] });
++      res.on('finish', () => this.answered++);
++      this.respond(res, this.received.length);
++    });
++  });
++
++  async start(): Promise<string> {
++    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
++    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/webhooks/orders`;
++  }
++
++  stop(): Promise<void> {
++    this.server.closeAllConnections();
++    return new Promise((resolve) => this.server.close(() => resolve()));
++  }
++
++  forOrder(orderId: string): ReceivedWebhook[] {
++    return this.received.filter((r) => r.body.orderId === orderId);
++  }
++}
++
++async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
++  const deadline = Date.now() + timeoutMs;
++  while (!check()) {
++    if (Date.now() > deadline) throw new Error('Timed out waiting for condition');
++    await new Promise((r) => setTimeout(r, 50));
++  }
++}
++
++describe('Order webhooks (e2e)', () => {
++  const partner = new FakePartner();
++  let ctx: TestContext;
++  let adminToken: string;
++  let customerToken: string;
++  let keySeq = 0;
++
++  beforeAll(async () => {
++    const url = await partner.start();
++    // Short timeout and backoff so retries finish within the test; production uses longer ones.
++    const options: OrderWebhookOptions = { url, timeoutMs: 5_000, attempts: 5, backoffDelayMs: 100 };
++    ctx = await createTestApp((builder) => builder.overrideProvider(ORDER_WEBHOOK_OPTIONS).useValue(options));
++    adminToken = await ctx.login('admin@example.com', Role.Admin);
++    customerToken = await ctx.login('jane@example.com');
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++    await partner.stop();
++  });
++
++  beforeEach(() => {
++    partner.respond = (res) => res.writeHead(200).end();
++  });
++
++  const createProduct = async (sku: string, stock = 10, priceCents = 1500): Promise<{ id: string }> => {
++    const res = await ctx
++      .http()
++      .post('/products')
++      .set('Authorization', `Bearer ${adminToken}`)
++      .send({ sku, name: `Product ${sku}`, priceCents, stock })
++      .expect(201);
++    return res.body as { id: string };
++  };
++
++  const placeOrder = (productId: string, quantity: number) =>
++    ctx
++      .http()
++      .post('/orders')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .set('Idempotency-Key', `webhook-key-${String(++keySeq).padStart(4, '0')}`)
++      .send({ items: [{ productId, quantity }] });
++
++  it('POSTs order.created with X-Event-Id after an order is created', async () => {
++    const product = await createProduct('HOOK-1', 10, 1200);
++
++    const order = await placeOrder(product.id, 2).expect(201);
++
++    await waitFor(() => partner.forOrder(order.body.id).length === 1);
++    const [hook] = partner.forOrder(order.body.id);
++    expect(hook.body).toEqual({ event: 'order.created', orderId: order.body.id, totalCents: 2400 });
++    expect(hook.headers['x-event-id']).toBe(order.body.id);
++    expect(hook.headers['content-type']).toContain('application/json');
++  });
++
++  it('retries failed deliveries with the same event id until the partner accepts', async () => {
++    const product = await createProduct('HOOK-2');
++    const before = partner.received.length;
++    partner.respond = (res, n) => (n - before >= 3 ? res.writeHead(200).end() : res.writeHead(503).end());
++
++    const order = await placeOrder(product.id, 1).expect(201);
++
++    await waitFor(() => partner.forOrder(order.body.id).length === 3);
++    const ids = partner.forOrder(order.body.id).map((h) => h.headers['x-event-id']);
++    expect(ids).toEqual([order.body.id, order.body.id, order.body.id]);
++  });
++
++  it('creates the order without waiting for a slow partner', async () => {
++    partner.respond = (res) => setTimeout(() => res.writeHead(200).end(), 2_000);
++    const product = await createProduct('HOOK-3');
++
++    const started = Date.now();
++    const order = await placeOrder(product.id, 1).expect(201);
++
++    expect(Date.now() - started).toBeLessThan(1_000);
++    await ctx.http().get(`/orders/${order.body.id}`).set('Authorization', `Bearer ${customerToken}`).expect(200);
++    // Let the slow delivery finish so no job is left in flight when the suite ends.
++    await waitFor(() => partner.forOrder(order.body.id).length === 1 && partner.answered === partner.received.length);
++  });
++
++  it('sends no webhook for an order that was not saved', async () => {
++    const product = await createProduct('HOOK-4', 1);
++
++    await placeOrder(product.id, 5).expect(422);
++    const saved = await placeOrder(product.id, 1).expect(201);
++
++    // Once the later, saved order's webhook arrived, an earlier job for the rejected order would have too.
++    await waitFor(() => partner.forOrder(saved.body.id).length >= 1);
++    const ordersNotified = new Set(partner.received.map((r) => r.body.orderId));
++    const res = await ctx.http().get('/orders?limit=100').set('Authorization', `Bearer ${customerToken}`).expect(200);
++    const savedIds = new Set((res.body.items as Array<{ id: string }>).map((o) => o.id));
++    expect([...ordersNotified].every((id) => savedIds.has(id))).toBe(true);
++  });
++});
+diff --git a/test/support/test-app.ts b/test/support/test-app.ts
+index 2a77fbc..74e4518 100644
+--- a/test/support/test-app.ts
++++ b/test/support/test-app.ts
+@@ -1,5 +1,5 @@
+ import type { INestApplication } from '@nestjs/common';
+-import { Test } from '@nestjs/testing';
++import { Test, type TestingModuleBuilder } from '@nestjs/testing';
+ import Redis from 'ioredis';
+ import request from 'supertest';
+ import type { App } from 'supertest/types';
+@@ -30,12 +30,13 @@ export interface TestContext {
+   close: () => Promise<void>;
+ }
+ 
+-export async function createTestApp(): Promise<TestContext> {
++/** `configure` lets a suite override more providers, e.g. point webhooks at a local server. */
++export async function createTestApp(configure?: (builder: TestingModuleBuilder) => TestingModuleBuilder): Promise<TestContext> {
+   const otp = new CapturingOtpSender();
+-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
++  const builder = Test.createTestingModule({ imports: [AppModule] })
+     .overrideProvider(OTP_SENDER)
+-    .useValue(otp)
+-    .compile();
++    .useValue(otp);
++  const moduleRef = await (configure ? configure(builder) : builder).compile();
+ 
+   const app = moduleRef.createNestApplication<INestApplication<App>>();
+   setupApp(app);

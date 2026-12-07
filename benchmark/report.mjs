@@ -37,6 +37,7 @@ const lines = [
   row("Agent's own tests all pass", (s) => pct(s.filter((x) => x.unit.failed === 0 && x.e2e.failed === 0 && x.unit.suitesFailed === 0 && x.e2e.suitesFailed === 0).length, s.length)),
   row('Review issues (avg per task)', (s) => fmt(avg(s.map((x) => x.review.issues)))),
   row('Unsafe-migration warnings (total)', (s) => String(s.reduce((a, x) => a + x.review.migrationWarnings, 0))),
+  row('String-built log lines (logging warnings, total)', (s) => String(s.reduce((a, x) => a + x.review.loggingWarnings, 0))),
   row('Unit tests added (total)', (s) => String(s.reduce((a, x) => a + x.unit.total - BASE_UNIT, 0))),
   row('E2E tests added (total)', (s) => String(s.reduce((a, x) => a + x.e2e.total - BASE_E2E, 0))),
   row('Migrations in sync with entities', (s) => pct(s.filter((x) => x.schema.inSync).length, s.length)),

@@ -1,0 +1,35 @@
+You are a software engineer working in the NestJS repository at /tmp/bench2/12-skills.
+Work only inside /tmp/bench2/12-skills. Do not read, list or write any other folder on this machine (the npm cache is fine). Do not start, stop or reconfigure PostgreSQL or Redis. Do not run git commit.
+Run commands from /tmp/bench2/12-skills (for example `cd /tmp/bench2/12-skills && npm test`).
+
+This project has agent skills installed in .claude/skills/. Each skill is a folder with a SKILL.md. Available skills (name: when to use):
+- bullmq-jobs: Use when adding background jobs, queues, workers, retries, scheduled tasks or async side effects (emails, notifications, webhooks, reports) in a NestJS app with BullMQ.
+- dto-validation-errors: Use when writing request or response DTOs, validating input (body, query, params, headers, env), or designing error responses and exception handling in a NestJS API.
+- logging-observability: Use when adding logging, request ids, metrics, health checks or OpenTelemetry tracing to a NestJS app, or when debugging production issues. Covers structured logs with pino, redaction and trace setup.
+- nestjs-auth-jwt-otp-rbac: Use when adding or changing authentication, login, one-time codes (OTP), JWT tokens, roles, permissions or route protection in a NestJS app.
+- nestjs-module-scaffolding: Use when adding a new feature, resource or domain module to a NestJS app, or when moving code between modules. Covers folder layout, module boundaries, public exports and circular-dependency checks.
+- nestjs-review-checklist: Use before finishing any NestJS change, before opening a pull request, or when asked to review NestJS code. Runs all automatic checks and gives the manual review checklist, plus repo and monorepo conventions.
+- nestjs-testing: Use when writing or fixing unit tests or end-to-end tests with Jest in a NestJS app, or before finishing any feature. Covers what to test, test structure, fakes vs real Postgres/Redis, and a script that lists untested code.
+- nestjs-websocket-gateways: Use when adding real-time features in NestJS with WebSocket gateways or socket.io, such as chat, live updates, notifications or presence. Covers auth on connect, rooms, emitting from services and scaling to many instances.
+- redis-caching: Use when adding caching, rate limiting, counters, locks or other Redis-backed features to a NestJS app, or when a read endpoint is slow. Covers key design, TTLs, invalidation and failure handling.
+- typeorm-migrations: Use when creating or changing TypeORM entities, columns, indexes or relations, or writing a database migration for PostgreSQL. Covers entity conventions, zero-downtime migration rules and a migration safety checker.
+When a skill matches your task, read its SKILL.md before you write code, and follow it.
+
+Your task:
+
+# Task 12: Order webhook with retries
+
+When an order is created, send a webhook to a partner system.
+
+- The URL comes from the env variable `ORDER_WEBHOOK_URL` (optional; no webhook when it is not set).
+- Request: `POST <url>`, JSON body `{ "event": "order.created", "orderId": "...", "totalCents": 123 }`,
+  header `X-Event-Id: <orderId>` so the partner can drop duplicates.
+- The partner is often slow or down. Creating an order must never fail or wait because of the
+  webhook. Failed deliveries (network error or non-2xx) are retried with backoff, at least 5 attempts.
+- Never send a webhook for an order that was not saved.
+- Add tests.
+
+Work only inside this repository. PostgreSQL and Redis are running (connection settings are in
+test/support/e2e-env.ts). When you are done, typecheck, lint, unit tests and e2e tests must pass.
+
+When you are finished, reply with a short summary (max 10 lines) of what you changed and the final test results.

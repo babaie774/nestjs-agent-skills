@@ -9,6 +9,7 @@ Agent: claude-code-subagent. Runs: 20. Tasks: 01, 02, 03, 04, 05, 06, 07, 08, 09
 | Agent's own tests all pass | 100% | 100% |
 | Review issues (avg per task) | 2.8 | 2.6 |
 | Unsafe-migration warnings (total) | 3 | 0 |
+| String-built log lines (logging warnings, total) | 0 | 0 |
 | Unit tests added (total) | 93 | 111 |
 | E2E tests added (total) | 104 | 112 |
 | Migrations in sync with entities | 100% | 100% |

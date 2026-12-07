@@ -1,0 +1,656 @@
+diff --git a/src/infra/database/data-source.options.ts b/src/infra/database/data-source.options.ts
+index b152024..43223ee 100644
+--- a/src/infra/database/data-source.options.ts
++++ b/src/infra/database/data-source.options.ts
+@@ -14,5 +14,8 @@ export function buildDataSourceOptions(url: string): DataSourceOptions {
+     // Never let TypeORM change the schema at runtime. Use migrations.
+     synchronize: false,
+     migrationsRun: false,
++    // One transaction per migration, so a migration can opt out with `transaction = false`
++    // (batched backfills, CREATE INDEX CONCURRENTLY).
++    migrationsTransactionMode: 'each',
+   };
+ }
+diff --git a/src/migrations/1796600000000-AddProductTitle.ts b/src/migrations/1796600000000-AddProductTitle.ts
+new file mode 100644
+index 0000000..501b041
+--- /dev/null
++++ b/src/migrations/1796600000000-AddProductTitle.ts
+@@ -0,0 +1,42 @@
++import { MigrationInterface, QueryRunner } from 'typeorm';
++
++/**
++ * Expand step of renaming products.name -> products.title.
++ *
++ * The old app version only knows "name" and keeps writing it during the deploy, so:
++ * - "title" is nullable (old inserts do not set it).
++ * - A trigger copies name -> title whenever a writer changes only "name", so rows written
++ *   by the old version still have a correct title. The new version writes both columns.
++ * Existing rows are backfilled in batches by the next migration.
++ * Contract (later release): stop writing "name", make "title" NOT NULL, drop the trigger and "name".
++ */
++export class AddProductTitle1796600000000 implements MigrationInterface {
++  name = 'AddProductTitle1796600000000';
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`ALTER TABLE "products" ADD COLUMN IF NOT EXISTS "title" character varying(200)`);
++    await queryRunner.query(`
++      CREATE OR REPLACE FUNCTION products_sync_title_from_name() RETURNS trigger AS $$
++      BEGIN
++        IF TG_OP = 'INSERT' THEN
++          IF NEW.title IS NULL THEN
++            NEW.title := NEW.name;
++          END IF;
++        ELSIF NEW.name IS DISTINCT FROM OLD.name AND NEW.title IS NOT DISTINCT FROM OLD.title THEN
++          NEW.title := NEW.name;
++        END IF;
++        RETURN NEW;
++      END;
++      $$ LANGUAGE plpgsql`);
++    await queryRunner.query(`
++      CREATE TRIGGER "trg_products_sync_title"
++      BEFORE INSERT OR UPDATE OF "name", "title" ON "products"
++      FOR EACH ROW EXECUTE FUNCTION products_sync_title_from_name()`);
++  }
++
++  public async down(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`DROP TRIGGER IF EXISTS "trg_products_sync_title" ON "products"`);
++    await queryRunner.query(`DROP FUNCTION IF EXISTS products_sync_title_from_name()`);
++    await queryRunner.query(`ALTER TABLE "products" DROP COLUMN IF EXISTS "title"`);
++  }
++}
+diff --git a/src/migrations/1796600000001-BackfillProductTitle.ts b/src/migrations/1796600000001-BackfillProductTitle.ts
+new file mode 100644
+index 0000000..ece5c06
+--- /dev/null
++++ b/src/migrations/1796600000001-BackfillProductTitle.ts
+@@ -0,0 +1,32 @@
++import { MigrationInterface, QueryRunner } from 'typeorm';
++
++const BATCH_SIZE = 1000;
++
++/**
++ * Copies name -> title for rows created before the "title" column existed.
++ * Runs outside one big transaction, in small batches, so it never holds long row locks
++ * while the old app version keeps serving traffic.
++ */
++export class BackfillProductTitle1796600000001 implements MigrationInterface {
++  name = 'BackfillProductTitle1796600000001';
++  transaction = false as const;
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    for (;;) {
++      const result: unknown = await queryRunner.query(
++        `UPDATE "products" SET "title" = "name"
++         WHERE "id" IN (SELECT "id" FROM "products" WHERE "title" IS NULL LIMIT ${BATCH_SIZE})`,
++      );
++      if (affectedRows(result) < BATCH_SIZE) break;
++    }
++  }
++
++  public async down(): Promise<void> {
++    // Nothing to undo: the previous migration's down() drops the column with its data.
++  }
++}
++
++/** The postgres driver returns [rows, affectedCount] for UPDATE statements. */
++function affectedRows(result: unknown): number {
++  return Array.isArray(result) && typeof result[1] === 'number' ? result[1] : 0;
++}
+diff --git a/src/modules/products/dto/product.dto.spec.ts b/src/modules/products/dto/product.dto.spec.ts
+new file mode 100644
+index 0000000..79c4492
+--- /dev/null
++++ b/src/modules/products/dto/product.dto.spec.ts
+@@ -0,0 +1,36 @@
++import { plainToInstance } from 'class-transformer';
++import { validateSync } from 'class-validator';
++import { CreateProductDto, UpdateProductDto } from './product.dto';
++
++function errorsFor<T extends object>(cls: new () => T, body: object): string[] {
++  const dto = plainToInstance(cls, body);
++  return validateSync(dto, { whitelist: true, forbidNonWhitelisted: true }).map((e) => e.property);
++}
++
++describe('product DTOs', () => {
++  const base = { sku: 'MUG-1', priceCents: 100 };
++
++  it('accepts a create with only title', () => {
++    expect(errorsFor(CreateProductDto, { ...base, title: 'Mug' })).toEqual([]);
++  });
++
++  it('accepts a create with only the deprecated name', () => {
++    expect(errorsFor(CreateProductDto, { ...base, name: 'Mug' })).toEqual([]);
++  });
++
++  it('rejects a create with neither title nor name', () => {
++    expect(errorsFor(CreateProductDto, base)).toEqual(['title']);
++  });
++
++  it('rejects a blank title', () => {
++    expect(errorsFor(CreateProductDto, { ...base, title: '   ' })).toEqual(['title']);
++  });
++
++  it('accepts an update without title or name', () => {
++    expect(errorsFor(UpdateProductDto, { stock: 2 })).toEqual([]);
++  });
++
++  it('validates title and name on update', () => {
++    expect(errorsFor(UpdateProductDto, { title: '', name: 'x'.repeat(201) }).sort()).toEqual(['name', 'title']);
++  });
++});
+diff --git a/src/modules/products/dto/product.dto.ts b/src/modules/products/dto/product.dto.ts
+index ab4530c..03ae526 100644
+--- a/src/modules/products/dto/product.dto.ts
++++ b/src/modules/products/dto/product.dto.ts
+@@ -1,6 +1,7 @@
+ import { PartialType } from '@nestjs/mapped-types';
+ import { Transform } from 'class-transformer';
+-import { IsBoolean, IsInt, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
++import { IsBoolean, IsInt, IsOptional, IsString, Length, Matches, Max, Min, ValidateIf } from 'class-validator';
++import type { Product } from '../product.entity';
+ 
+ const trim = ({ value }: { value: unknown }): unknown => (typeof value === 'string' ? value.trim() : value);
+ 
+@@ -9,10 +10,19 @@ export class CreateProductDto {
+   @Matches(/^[A-Z0-9-]{3,64}$/, { message: 'sku must be 3-64 chars: A-Z, 0-9 or -' })
+   sku: string;
+ 
++  /** Required unless the deprecated `name` is sent. Wins over `name` when both are sent. */
++  @ValidateIf((o: CreateProductDto) => o.title !== undefined || o.name === undefined)
+   @Transform(trim)
+   @IsString()
+   @Length(1, 200)
+-  name: string;
++  title?: string;
++
++  /** Deprecated alias of `title`, still sent by old mobile app versions. */
++  @IsOptional()
++  @Transform(trim)
++  @IsString()
++  @Length(1, 200)
++  name?: string;
+ 
+   @IsInt()
+   @Min(0)
+@@ -30,3 +40,31 @@ export class CreateProductDto {
+ }
+ 
+ export class UpdateProductDto extends PartialType(CreateProductDto) {}
++
++export class ProductResponseDto {
++  id: string;
++  sku: string;
++  title: string;
++  /** Deprecated: same value as `title`, kept for old mobile app versions. */
++  name: string;
++  priceCents: number;
++  stock: number;
++  isActive: boolean;
++  createdAt: Date;
++  updatedAt: Date;
++
++  static from(product: Product): ProductResponseDto {
++    const title = product.title ?? product.name;
++    return {
++      id: product.id,
++      sku: product.sku,
++      title,
++      name: title,
++      priceCents: product.priceCents,
++      stock: product.stock,
++      isActive: product.isActive,
++      createdAt: product.createdAt,
++      updatedAt: product.updatedAt,
++    };
++  }
++}
+diff --git a/src/modules/products/product.entity.ts b/src/modules/products/product.entity.ts
+index b43947b..07d16a0 100644
+--- a/src/modules/products/product.entity.ts
++++ b/src/modules/products/product.entity.ts
+@@ -11,9 +11,20 @@ export class Product {
+   @Column({ type: 'varchar', length: 64 })
+   sku: string;
+ 
++  /**
++   * Deprecated: replaced by `title`. Still written (same value as `title`) because the
++   * previous app version reads it during deploys. Drop in a later release.
++   */
+   @Column({ type: 'varchar', length: 200 })
+   name: string;
+ 
++  /**
++   * Nullable only until the expand/contract rename is finished: rows written by the old
++   * app version get it from a database trigger, older rows from the backfill migration.
++   */
++  @Column({ type: 'varchar', length: 200, nullable: true })
++  title: string | null;
++
+   /** Money is stored as integer cents. Never use float for money. */
+   @Column({ type: 'integer' })
+   priceCents: number;
+diff --git a/src/modules/products/products.controller.ts b/src/modules/products/products.controller.ts
+index c62cf23..5d2687d 100644
+--- a/src/modules/products/products.controller.ts
++++ b/src/modules/products/products.controller.ts
+@@ -1,8 +1,8 @@
+-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+-import { PaginationQueryDto } from '../../common/pagination/pagination.dto';
++import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
++import { type Paginated, PaginationQueryDto } from '../../common/pagination/pagination.dto';
+ import { Public, Roles } from '../auth/decorators';
+ import { Role } from '../users/user.entity';
+-import { CreateProductDto, UpdateProductDto } from './dto/product.dto';
++import { CreateProductDto, ProductResponseDto, UpdateProductDto } from './dto/product.dto';
+ import { ProductsService } from './products.service';
+ 
+ @Controller('products')
+@@ -11,25 +11,25 @@ export class ProductsController {
+ 
+   @Public()
+   @Get()
+-  list(@Query() query: PaginationQueryDto) {
++  list(@Query() query: PaginationQueryDto): Promise<Paginated<ProductResponseDto>> {
+     return this.products.list(query);
+   }
+ 
+   @Public()
+   @Get(':id')
+-  get(@Param('id') id: string) {
++  get(@Param('id', ParseUUIDPipe) id: string): Promise<ProductResponseDto> {
+     return this.products.get(id);
+   }
+ 
+   @Roles(Role.Admin)
+   @Post()
+-  create(@Body() dto: CreateProductDto) {
++  create(@Body() dto: CreateProductDto): Promise<ProductResponseDto> {
+     return this.products.create(dto);
+   }
+ 
+   @Roles(Role.Admin)
+   @Patch(':id')
+-  update(@Param('id') id: string, @Body() dto: UpdateProductDto) {
++  update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateProductDto): Promise<ProductResponseDto> {
+     return this.products.update(id, dto);
+   }
+ }
+diff --git a/src/modules/products/products.service.spec.ts b/src/modules/products/products.service.spec.ts
+new file mode 100644
+index 0000000..1934975
+--- /dev/null
++++ b/src/modules/products/products.service.spec.ts
+@@ -0,0 +1,129 @@
++import type { Repository } from 'typeorm';
++import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
++import { PaginationQueryDto } from '../../common/pagination/pagination.dto';
++import { Product } from './product.entity';
++import { ProductsService } from './products.service';
++
++type ProductRepo = jest.Mocked<Pick<Repository<Product>, 'findOneBy' | 'findAndCount' | 'create' | 'merge' | 'save'>>;
++
++function makeProduct(overrides: Partial<Product> = {}): Product {
++  return Object.assign(new Product(), {
++    id: '7b4a3c1e-4d1f-4a43-9d7a-5c8f0b2a1e11',
++    sku: 'MUG-1',
++    name: 'Mug',
++    title: 'Mug',
++    priceCents: 1200,
++    stock: 3,
++    isActive: true,
++    version: 1,
++    createdAt: new Date('2026-12-01T00:00:00Z'),
++    updatedAt: new Date('2026-12-01T00:00:00Z'),
++    ...overrides,
++  });
++}
++
++function makeRepo(): ProductRepo {
++  return {
++    findOneBy: jest.fn().mockResolvedValue(null),
++    findAndCount: jest.fn().mockResolvedValue([[], 0]),
++    create: jest.fn((data: Partial<Product>) => Object.assign(new Product(), data)),
++    merge: jest.fn((target: Product, ...sources: Partial<Product>[]) : Product => Object.assign(target, ...sources) as Product),
++    save: jest.fn((p: Product) => Promise.resolve(Object.assign(new Product(), makeProduct(), p))),
++  } as unknown as ProductRepo;
++}
++
++describe('ProductsService', () => {
++  let repo: ProductRepo;
++  let service: ProductsService;
++
++  beforeEach(() => {
++    repo = makeRepo();
++    service = new ProductsService(repo as unknown as Repository<Product>);
++  });
++
++  describe('create', () => {
++    it('writes the title to both the title and name columns', async () => {
++      await service.create({ sku: 'MUG-1', title: 'Big mug', priceCents: 1200 });
++
++      expect(repo.save).toHaveBeenCalledWith(expect.objectContaining({ title: 'Big mug', name: 'Big mug' }));
++    });
++
++    it('treats the deprecated name as the title', async () => {
++      const res = await service.create({ sku: 'MUG-1', name: 'Old app mug', priceCents: 1200 });
++
++      expect(repo.save).toHaveBeenCalledWith(expect.objectContaining({ title: 'Old app mug', name: 'Old app mug' }));
++      expect(res).toMatchObject({ title: 'Old app mug', name: 'Old app mug' });
++    });
++
++    it('prefers title when both title and name are sent', async () => {
++      const res = await service.create({ sku: 'MUG-1', title: 'New', name: 'Old', priceCents: 1200 });
++
++      expect(res).toMatchObject({ title: 'New', name: 'New' });
++    });
++
++    it('throws ConflictError for a duplicate SKU', async () => {
++      repo.findOneBy.mockResolvedValue(makeProduct());
++
++      await expect(service.create({ sku: 'MUG-1', title: 'Mug', priceCents: 1 })).rejects.toBeInstanceOf(ConflictError);
++      expect(repo.save).not.toHaveBeenCalled();
++    });
++  });
++
++  describe('update', () => {
++    it('updates both columns when title is sent', async () => {
++      repo.findOneBy.mockResolvedValue(makeProduct());
++
++      const res = await service.update('id', { title: 'Renamed' });
++
++      expect(repo.save).toHaveBeenCalledWith(expect.objectContaining({ title: 'Renamed', name: 'Renamed' }));
++      expect(res).toMatchObject({ title: 'Renamed', name: 'Renamed' });
++    });
++
++    it('updates both columns when only the deprecated name is sent', async () => {
++      repo.findOneBy.mockResolvedValue(makeProduct());
++
++      const res = await service.update('id', { name: 'Old app rename' });
++
++      expect(res).toMatchObject({ title: 'Old app rename', name: 'Old app rename' });
++    });
++
++    it('keeps the title when neither title nor name is sent', async () => {
++      repo.findOneBy.mockResolvedValue(makeProduct({ title: 'Mug', name: 'Mug' }));
++
++      const res = await service.update('id', { stock: 9 });
++
++      expect(res).toMatchObject({ title: 'Mug', name: 'Mug', stock: 9 });
++    });
++
++    it('throws NotFoundError for an unknown product', async () => {
++      await expect(service.update('missing', { title: 'X' })).rejects.toBeInstanceOf(NotFoundError);
++    });
++  });
++
++  describe('reads', () => {
++    it('falls back to name for rows not backfilled yet', async () => {
++      repo.findOneBy.mockResolvedValue(makeProduct({ title: null, name: 'Legacy' }));
++
++      const res = await service.get('id');
++
++      expect(res).toMatchObject({ title: 'Legacy', name: 'Legacy' });
++    });
++
++    it('returns title and name for every listed product', async () => {
++      repo.findAndCount.mockResolvedValue([[makeProduct({ title: 'A', name: 'A' })], 1]);
++
++      const res = await service.list(Object.assign(new PaginationQueryDto(), { page: 1, limit: 20 }));
++
++      expect(res.items).toEqual([expect.objectContaining({ title: 'A', name: 'A' })]);
++      expect(res.total).toBe(1);
++    });
++
++    it('does not return entity-only fields', async () => {
++      repo.findOneBy.mockResolvedValue(makeProduct());
++
++      const res = await service.get('id');
++
++      expect(res).not.toHaveProperty('version');
++    });
++  });
++});
+diff --git a/src/modules/products/products.service.ts b/src/modules/products/products.service.ts
+index cabcea1..345605e 100644
+--- a/src/modules/products/products.service.ts
++++ b/src/modules/products/products.service.ts
+@@ -1,38 +1,65 @@
+-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
++import { Injectable } from '@nestjs/common';
+ import { InjectRepository } from '@nestjs/typeorm';
+ import { Repository } from 'typeorm';
+-import { PaginationQueryDto } from '../../common/pagination/pagination.dto';
+-import { CreateProductDto, UpdateProductDto } from './dto/product.dto';
++import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
++import { type Paginated, paginate, PaginationQueryDto } from '../../common/pagination/pagination.dto';
++import { CreateProductDto, ProductResponseDto, UpdateProductDto } from './dto/product.dto';
+ import { Product } from './product.entity';
+ 
+ @Injectable()
+ export class ProductsService {
+   constructor(@InjectRepository(Product) private readonly products: Repository<Product>) {}
+ 
+-  async list(query: PaginationQueryDto) {
++  async list(query: PaginationQueryDto): Promise<Paginated<ProductResponseDto>> {
+     const [items, total] = await this.products.findAndCount({
+       where: { isActive: true },
+-      order: { createdAt: 'DESC' },
++      order: { createdAt: 'DESC', id: 'ASC' },
+       skip: query.offset,
+       take: query.limit,
+     });
+-    return { items, total, page: query.page, limit: query.limit };
++    return paginate(
++      items.map((p) => ProductResponseDto.from(p)),
++      total,
++      query,
++    );
+   }
+ 
+-  async get(id: string) {
+-    const product = await this.products.findOneBy({ id });
+-    if (!product) throw new NotFoundException('Product not found');
+-    return product;
++  async get(id: string): Promise<ProductResponseDto> {
++    return ProductResponseDto.from(await this.findOrFail(id));
+   }
+ 
+-  async create(dto: CreateProductDto) {
++  async create(dto: CreateProductDto): Promise<ProductResponseDto> {
+     const existing = await this.products.findOneBy({ sku: dto.sku });
+-    if (existing) throw new ConflictException(`SKU ${dto.sku} already exists`);
+-    return this.products.save(this.products.create(dto));
++    if (existing) throw new ConflictError(`SKU ${dto.sku} already exists`, { sku: dto.sku });
++
++    const { title, name, ...rest } = dto;
++    const resolvedTitle = title ?? name;
++    if (resolvedTitle === undefined) throw new Error('CreateProductDto validation must require title or name');
++
++    const product = this.products.create({ ...rest, ...titleColumns(resolvedTitle) });
++    return ProductResponseDto.from(await this.products.save(product));
+   }
+ 
+-  async update(id: string, dto: UpdateProductDto) {
+-    const product = await this.get(id);
+-    return this.products.save(this.products.merge(product, dto));
++  async update(id: string, dto: UpdateProductDto): Promise<ProductResponseDto> {
++    const product = await this.findOrFail(id);
++    const { title, name, ...rest } = dto;
++    const resolvedTitle = title ?? name ?? undefined;
++
++    this.products.merge(product, rest, resolvedTitle === undefined ? {} : titleColumns(resolvedTitle));
++    return ProductResponseDto.from(await this.products.save(product));
+   }
++
++  private async findOrFail(id: string): Promise<Product> {
++    const product = await this.products.findOneBy({ id });
++    if (!product) throw new NotFoundError('Product', id);
++    return product;
++  }
++}
++
++/**
++ * Writes the title to both columns: the previous app version still reads "name"
++ * while both versions run during a deploy.
++ */
++function titleColumns(title: string): Pick<Product, 'title' | 'name'> {
++  return { title, name: title };
+ }
+diff --git a/test/app.e2e-spec.ts b/test/app.e2e-spec.ts
+index 4e40a4c..f2acc20 100644
+--- a/test/app.e2e-spec.ts
++++ b/test/app.e2e-spec.ts
+@@ -26,7 +26,7 @@ describe('Shop API (e2e)', () => {
+       .http()
+       .post('/products')
+       .set('Authorization', `Bearer ${adminToken}`)
+-      .send({ sku, name: `Product ${sku}`, priceCents, stock })
++      .send({ sku, title: `Product ${sku}`, priceCents, stock })
+       .expect(201);
+     return res.body as ProductBody;
+   };
+diff --git a/test/products-title.e2e-spec.ts b/test/products-title.e2e-spec.ts
+new file mode 100644
+index 0000000..0ab4152
+--- /dev/null
++++ b/test/products-title.e2e-spec.ts
+@@ -0,0 +1,138 @@
++import { Role } from '../src/modules/users/user.entity';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface ProductBody {
++  id: string;
++  title: string;
++  name: string;
++}
++
++interface ProductRow {
++  title: string | null;
++  name: string;
++}
++
++describe('Product title rename (e2e)', () => {
++  let ctx: TestContext;
++  let adminToken: string;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++    adminToken = await ctx.login('admin@example.com', Role.Admin);
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const post = (body: object) => ctx.http().post('/products').set('Authorization', `Bearer ${adminToken}`).send(body);
++  const patch = (id: string, body: object) => ctx.http().patch(`/products/${id}`).set('Authorization', `Bearer ${adminToken}`).send(body);
++  const row = async (id: string): Promise<ProductRow> => {
++    const rows: ProductRow[] = await ctx.dataSource.query(`SELECT title, name FROM products WHERE id = $1`, [id]);
++    return rows[0];
++  };
++
++  describe('new API', () => {
++    it('creates with title and returns title and name', async () => {
++      const res = await post({ sku: 'TTL-1', title: 'Blue mug', priceCents: 100 }).expect(201);
++
++      expect(res.body).toMatchObject({ title: 'Blue mug', name: 'Blue mug' });
++      expect(await row((res.body as ProductBody).id)).toEqual({ title: 'Blue mug', name: 'Blue mug' });
++    });
++
++    it('still accepts the deprecated name on create', async () => {
++      const res = await post({ sku: 'TTL-2', name: 'Red mug', priceCents: 100 }).expect(201);
++
++      expect(res.body).toMatchObject({ title: 'Red mug', name: 'Red mug' });
++      expect(await row((res.body as ProductBody).id)).toEqual({ title: 'Red mug', name: 'Red mug' });
++    });
++
++    it('rejects a create with neither title nor name', async () => {
++      const res = await post({ sku: 'TTL-3', priceCents: 100 }).expect(400);
++
++      expect(res.body).toMatchObject({ statusCode: 400, code: 'VALIDATION_FAILED' });
++      expect(res.body.details).toEqual(expect.arrayContaining([expect.stringContaining('title')]));
++    });
++
++    it('updates the title with title or with the deprecated name', async () => {
++      const created = (await post({ sku: 'TTL-4', title: 'Cup', priceCents: 100 }).expect(201)).body as ProductBody;
++
++      const byTitle = await patch(created.id, { title: 'Tea cup' }).expect(200);
++      expect(byTitle.body).toMatchObject({ title: 'Tea cup', name: 'Tea cup' });
++
++      const byName = await patch(created.id, { name: 'Coffee cup' }).expect(200);
++      expect(byName.body).toMatchObject({ title: 'Coffee cup', name: 'Coffee cup' });
++      expect(await row(created.id)).toEqual({ title: 'Coffee cup', name: 'Coffee cup' });
++    });
++
++    it('returns title and name on get and list', async () => {
++      const created = (await post({ sku: 'TTL-5', title: 'Plate', priceCents: 100 }).expect(201)).body as ProductBody;
++
++      const one = await ctx.http().get(`/products/${created.id}`).expect(200);
++      expect(one.body).toMatchObject({ title: 'Plate', name: 'Plate' });
++
++      const list = await ctx.http().get('/products?limit=100').expect(200);
++      for (const item of list.body.items as ProductBody[]) {
++        expect(item.title).toEqual(expect.any(String));
++        expect(item.name).toBe(item.title);
++      }
++    });
++
++    it('returns 404 with a stable code for an unknown product', async () => {
++      const res = await ctx.http().get('/products/00000000-0000-4000-8000-000000000000').expect(404);
++      expect(res.body.code).toBe('NOT_FOUND');
++    });
++  });
++
++  describe('old API version writing only "name" during the deploy', () => {
++    it('gives rows inserted with only name a title', async () => {
++      const [{ id }]: { id: string }[] = await ctx.dataSource.query(
++        `INSERT INTO products (sku, name, price_cents, version) VALUES ('OLD-1', 'Old insert', 100, 1) RETURNING id`,
++      );
++
++      expect(await row(id)).toEqual({ title: 'Old insert', name: 'Old insert' });
++      const res = await ctx.http().get(`/products/${id}`).expect(200);
++      expect(res.body).toMatchObject({ title: 'Old insert', name: 'Old insert' });
++    });
++
++    it('keeps the title in sync when only name is updated', async () => {
++      const created = (await post({ sku: 'OLD-2', title: 'Before', priceCents: 100 }).expect(201)).body as ProductBody;
++
++      await ctx.dataSource.query(`UPDATE products SET name = 'After', version = version + 1 WHERE id = $1`, [created.id]);
++
++      const res = await ctx.http().get(`/products/${created.id}`).expect(200);
++      expect(res.body).toMatchObject({ title: 'After', name: 'After' });
++    });
++
++    it('can still read the name the new version wrote', async () => {
++      const created = (await post({ sku: 'OLD-3', title: 'Shared', priceCents: 100 }).expect(201)).body as ProductBody;
++
++      expect((await row(created.id)).name).toBe('Shared');
++    });
++  });
++
++  describe('migration', () => {
++    it('backfills title from name for products created before the column existed', async () => {
++      await ctx.dataSource.undoLastMigration({ transaction: 'each' });
++      await ctx.dataSource.undoLastMigration({ transaction: 'each' });
++      const columns: unknown[] = await ctx.dataSource.query(
++        `SELECT 1 FROM information_schema.columns WHERE table_name = 'products' AND column_name = 'title'`,
++      );
++      expect(columns).toHaveLength(0);
++      await ctx.dataSource.query(
++        `INSERT INTO products (sku, name, price_cents, version)
++         SELECT 'LEGACY-' || i, 'Legacy ' || i, 100, 1 FROM generate_series(1, 1500) AS i`,
++      );
++
++      await ctx.dataSource.runMigrations({ transaction: 'each' });
++
++      const [{ missing }]: { missing: string }[] = await ctx.dataSource.query(
++        `SELECT count(*) AS missing FROM products WHERE title IS NULL OR title <> name`,
++      );
++      expect(Number(missing)).toBe(0);
++      const [legacy]: { id: string }[] = await ctx.dataSource.query(`SELECT id FROM products WHERE sku = 'LEGACY-1'`);
++      const res = await ctx.http().get(`/products/${legacy.id}`).expect(200);
++      expect(res.body).toMatchObject({ title: 'Legacy 1', name: 'Legacy 1' });
++    });
++  });
++});

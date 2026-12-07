@@ -56,6 +56,10 @@ for task in "${TASK_IDS[@]}"; do
       echo "== $id"
       mkdir -p "$work"
       tar -C "$ROOT/example" --exclude=node_modules --exclude=dist --exclude=coverage -cf - . | tar -C "$work" -xf -
+      # Tasks marked "start: legacy" begin from a messier version of the app (fewer good examples to copy).
+      if grep -q 'start: legacy' "$task_file"; then
+        (cd "$work" && git apply "$ROOT/benchmark/fixtures/legacy.patch")
+      fi
       (cd "$work" && npm ci --silent --no-audit --no-fund >/dev/null)
       (cd "$work" && git init -q && git add -A && git -c user.name=bench -c user.email=bench@localhost commit -qm base)
 

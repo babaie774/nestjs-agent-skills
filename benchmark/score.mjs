@@ -62,8 +62,9 @@ const hiddenDir = join(work, 'test', 'hidden');
 rmSync(hiddenDir, { recursive: true, force: true });
 mkdirSync(hiddenDir, { recursive: true });
 copyFileSync(join(root, 'benchmark/checks/helpers.ts'), join(hiddenDir, 'helpers.ts'));
-const spec = readdirSync(join(root, 'benchmark/checks')).find((f) => f.startsWith(`${task}-`));
-copyFileSync(join(root, 'benchmark/checks', spec), join(hiddenDir, spec));
+for (const f of readdirSync(join(root, 'benchmark/checks')).filter((name) => name.startsWith(`${task}-`))) {
+  copyFileSync(join(root, 'benchmark/checks', f), join(hiddenDir, f));
+}
 result.hidden = jestJson(['--config', 'test/jest-e2e.json', 'test/hidden']);
 rmSync(hiddenDir, { recursive: true, force: true });
 

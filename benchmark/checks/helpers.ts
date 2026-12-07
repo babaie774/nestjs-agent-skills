@@ -1,4 +1,10 @@
 // Shared helpers for hidden acceptance tests. Copied to <app>/test/hidden/ before scoring.
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { AppModule } from '../../src/app.module';
+import { setupApp } from '../../src/app.setup';
 import { Role } from '../../src/modules/users/user.entity';
 import type { TestContext } from '../support/test-app';
 
@@ -44,4 +50,20 @@ export async function waitFor<T>(fn: () => Promise<T | undefined>, timeoutMs = 1
     await new Promise((r) => setTimeout(r, 200));
   }
   return undefined;
+}
+
+/**
+ * Start a second app instance on the same database and Redis, without resetting data.
+ * Used to check multi-instance behavior.
+ */
+export async function startExtraInstance(): Promise<INestApplication> {
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  const app = moduleRef.createNestApplication();
+  setupApp(app);
+  await app.listen(0);
+  return app;
+}
+
+export function portOf(app: INestApplication): number {
+  return ((app.getHttpServer() as Server).address() as AddressInfo).port;
 }

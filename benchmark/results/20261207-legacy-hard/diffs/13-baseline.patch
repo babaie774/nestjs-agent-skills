@@ -1,0 +1,549 @@
+diff --git a/src/migrations/1796584205547-RefreshTokens.ts b/src/migrations/1796584205547-RefreshTokens.ts
+new file mode 100644
+index 0000000..8f0f0a7
+--- /dev/null
++++ b/src/migrations/1796584205547-RefreshTokens.ts
+@@ -0,0 +1,25 @@
++import { MigrationInterface, QueryRunner } from 'typeorm';
++
++export class RefreshTokens1796584205547 implements MigrationInterface {
++  name = 'RefreshTokens1796584205547';
++
++  public async up(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(
++      `CREATE TABLE "refresh_tokens" ("id" uuid NOT NULL DEFAULT gen_random_uuid(), "user_id" uuid NOT NULL, "family_id" uuid NOT NULL, "token_hash" character(64) NOT NULL, "expires_at" TIMESTAMP WITH TIME ZONE NOT NULL, "used_at" TIMESTAMP WITH TIME ZONE, "revoked_at" TIMESTAMP WITH TIME ZONE, "created_at" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT "PK_refresh_tokens" PRIMARY KEY ("id"))`,
++    );
++    await queryRunner.query(`CREATE INDEX "IDX_refresh_tokens_user_id" ON "refresh_tokens" ("user_id") `);
++    await queryRunner.query(`CREATE INDEX "IDX_refresh_tokens_family_id" ON "refresh_tokens" ("family_id") `);
++    await queryRunner.query(`CREATE UNIQUE INDEX "IDX_refresh_tokens_token_hash" ON "refresh_tokens" ("token_hash") `);
++    await queryRunner.query(
++      `ALTER TABLE "refresh_tokens" ADD CONSTRAINT "FK_refresh_tokens_user_id" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE NO ACTION`,
++    );
++  }
++
++  public async down(queryRunner: QueryRunner): Promise<void> {
++    await queryRunner.query(`ALTER TABLE "refresh_tokens" DROP CONSTRAINT "FK_refresh_tokens_user_id"`);
++    await queryRunner.query(`DROP INDEX "public"."IDX_refresh_tokens_token_hash"`);
++    await queryRunner.query(`DROP INDEX "public"."IDX_refresh_tokens_family_id"`);
++    await queryRunner.query(`DROP INDEX "public"."IDX_refresh_tokens_user_id"`);
++    await queryRunner.query(`DROP TABLE "refresh_tokens"`);
++  }
++}
+diff --git a/src/modules/auth/auth.controller.ts b/src/modules/auth/auth.controller.ts
+index 35e5ebc..0e5f212 100644
+--- a/src/modules/auth/auth.controller.ts
++++ b/src/modules/auth/auth.controller.ts
+@@ -1,7 +1,7 @@
+ import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
+ import { AuthService } from './auth.service';
+ import { Public } from './decorators';
+-import { RequestOtpDto, TokenResponseDto, VerifyOtpDto } from './dto/otp.dto';
++import { RefreshTokenDto, RequestOtpDto, TokenResponseDto, VerifyOtpDto } from './dto/otp.dto';
+ 
+ @Public()
+ @Controller('auth')
+@@ -20,4 +20,10 @@ export class AuthController {
+   verifyOtp(@Body() dto: VerifyOtpDto): Promise<TokenResponseDto> {
+     return this.auth.verifyOtp(dto.email, dto.code);
+   }
++
++  @Post('refresh')
++  @HttpCode(HttpStatus.OK)
++  refresh(@Body() dto: RefreshTokenDto): Promise<TokenResponseDto> {
++    return this.auth.refresh(dto.refreshToken);
++  }
+ }
+diff --git a/src/modules/auth/auth.module.ts b/src/modules/auth/auth.module.ts
+index 7b5ae54..ce4b99d 100644
+--- a/src/modules/auth/auth.module.ts
++++ b/src/modules/auth/auth.module.ts
+@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
+ import { ConfigService } from '@nestjs/config';
+ import { APP_GUARD } from '@nestjs/core';
+ import { JwtModule } from '@nestjs/jwt';
++import { TypeOrmModule } from '@nestjs/typeorm';
+ import type { Env } from '../../config/env.validation';
+ import { UsersModule } from '../users/users.module';
+ import { AuthController } from './auth.controller';
+@@ -11,10 +12,13 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
+ import { RolesGuard } from './guards/roles.guard';
+ import { LogOtpSender } from './log-otp.sender';
+ import { OtpService } from './otp.service';
++import { RefreshToken } from './refresh/refresh-token.entity';
++import { RefreshTokensService } from './refresh/refresh-tokens.service';
+ 
+ @Module({
+   imports: [
+     UsersModule,
++    TypeOrmModule.forFeature([RefreshToken]),
+     JwtModule.registerAsync({
+       global: true,
+       inject: [ConfigService],
+@@ -28,6 +32,7 @@ import { OtpService } from './otp.service';
+   providers: [
+     AuthService,
+     OtpService,
++    RefreshTokensService,
+     { provide: OTP_SENDER, useClass: LogOtpSender },
+     // Order matters: authenticate first, then check roles.
+     { provide: APP_GUARD, useClass: JwtAuthGuard },
+diff --git a/src/modules/auth/auth.service.spec.ts b/src/modules/auth/auth.service.spec.ts
+new file mode 100644
+index 0000000..922a6c9
+--- /dev/null
++++ b/src/modules/auth/auth.service.spec.ts
+@@ -0,0 +1,67 @@
++import type { ConfigService } from '@nestjs/config';
++import type { JwtService } from '@nestjs/jwt';
++import { UnauthorizedError } from '../../common/errors/domain.error';
++import type { Env } from '../../config/env.validation';
++import { Role, type User } from '../users/user.entity';
++import type { UsersService } from '../users/users.service';
++import { AuthService } from './auth.service';
++import type { OtpSender } from './auth.types';
++import type { OtpService } from './otp.service';
++import type { RefreshTokensService } from './refresh/refresh-tokens.service';
++
++describe('AuthService', () => {
++  const user = { id: 'user-1', role: Role.Admin } as User;
++  let otp: { verify: jest.Mock; issue: jest.Mock };
++  let users: { findOrCreateByEmail: jest.Mock; findById: jest.Mock };
++  let jwt: { signAsync: jest.Mock };
++  let refreshTokens: { issue: jest.Mock; rotate: jest.Mock };
++  let service: AuthService;
++
++  beforeEach(() => {
++    otp = { verify: jest.fn().mockResolvedValue(undefined), issue: jest.fn() };
++    users = { findOrCreateByEmail: jest.fn().mockResolvedValue(user), findById: jest.fn().mockResolvedValue(user) };
++    jwt = { signAsync: jest.fn().mockResolvedValue('access-token') };
++    refreshTokens = { issue: jest.fn().mockResolvedValue('refresh-1'), rotate: jest.fn() };
++    const config = { get: jest.fn().mockReturnValue(900) };
++    const sender: OtpSender = { send: jest.fn() };
++    service = new AuthService(
++      otp as unknown as OtpService,
++      users as unknown as UsersService,
++      jwt as unknown as JwtService,
++      config as unknown as ConfigService<Env, true>,
++      refreshTokens as unknown as RefreshTokensService,
++      sender,
++    );
++  });
++
++  it('returns a refresh token after OTP verification', async () => {
++    const res = await service.verifyOtp('a@example.com', '123456');
++
++    expect(refreshTokens.issue).toHaveBeenCalledWith('user-1');
++    expect(res).toEqual({ accessToken: 'access-token', refreshToken: 'refresh-1', tokenType: 'Bearer', expiresIn: 900 });
++  });
++
++  it('does not issue a refresh token when the OTP is wrong', async () => {
++    otp.verify.mockRejectedValue(new UnauthorizedError('bad'));
++
++    await expect(service.verifyOtp('a@example.com', '000000')).rejects.toBeInstanceOf(UnauthorizedError);
++    expect(refreshTokens.issue).not.toHaveBeenCalled();
++  });
++
++  it('rotates the refresh token and signs an access token with the current role', async () => {
++    refreshTokens.rotate.mockResolvedValue({ userId: 'user-1', refreshToken: 'refresh-2' });
++
++    const res = await service.refresh('refresh-1');
++
++    expect(refreshTokens.rotate).toHaveBeenCalledWith('refresh-1');
++    expect(jwt.signAsync).toHaveBeenCalledWith({ sub: 'user-1', role: Role.Admin });
++    expect(res).toEqual({ accessToken: 'access-token', refreshToken: 'refresh-2', tokenType: 'Bearer', expiresIn: 900 });
++  });
++
++  it('propagates a rejected refresh token', async () => {
++    refreshTokens.rotate.mockRejectedValue(new UnauthorizedError('invalid'));
++
++    await expect(service.refresh('bad')).rejects.toBeInstanceOf(UnauthorizedError);
++    expect(jwt.signAsync).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/modules/auth/auth.service.ts b/src/modules/auth/auth.service.ts
+index d269ef8..ab6d0f7 100644
+--- a/src/modules/auth/auth.service.ts
++++ b/src/modules/auth/auth.service.ts
+@@ -6,6 +6,8 @@ import { UsersService } from '../users/users.service';
+ import { OTP_SENDER, type JwtPayload, type OtpSender } from './auth.types';
+ import type { TokenResponseDto } from './dto/otp.dto';
+ import { OtpService } from './otp.service';
++import { RefreshTokensService } from './refresh/refresh-tokens.service';
++import type { User } from '../users/user.entity';
+ 
+ @Injectable()
+ export class AuthService {
+@@ -14,6 +16,7 @@ export class AuthService {
+     private readonly users: UsersService,
+     private readonly jwt: JwtService,
+     private readonly config: ConfigService<Env, true>,
++    private readonly refreshTokens: RefreshTokensService,
+     @Inject(OTP_SENDER) private readonly sender: OtpSender,
+   ) {}
+ 
+@@ -25,9 +28,22 @@ export class AuthService {
+   async verifyOtp(email: string, code: string): Promise<TokenResponseDto> {
+     await this.otp.verify(email, code);
+     const user = await this.users.findOrCreateByEmail(email);
++    const refreshToken = await this.refreshTokens.issue(user.id);
++    return this.tokenResponse(user, refreshToken);
++  }
++
++  /** Rotates the refresh token and issues a new access token with the user's current role. */
++  async refresh(token: string): Promise<TokenResponseDto> {
++    const { userId, refreshToken } = await this.refreshTokens.rotate(token);
++    const user = await this.users.findById(userId);
++    return this.tokenResponse(user, refreshToken);
++  }
++
++  private async tokenResponse(user: User, refreshToken: string): Promise<TokenResponseDto> {
+     const payload: JwtPayload = { sub: user.id, role: user.role };
+     return {
+       accessToken: await this.jwt.signAsync(payload),
++      refreshToken,
+       tokenType: 'Bearer',
+       expiresIn: this.config.get('JWT_EXPIRES_IN_SECONDS', { infer: true }),
+     };
+diff --git a/src/modules/auth/dto/otp.dto.ts b/src/modules/auth/dto/otp.dto.ts
+index 0f5381e..6026fb2 100644
+--- a/src/modules/auth/dto/otp.dto.ts
++++ b/src/modules/auth/dto/otp.dto.ts
+@@ -1,5 +1,5 @@
+ import { Transform } from 'class-transformer';
+-import { IsEmail, Matches, MaxLength } from 'class-validator';
++import { IsEmail, IsString, Matches, MaxLength } from 'class-validator';
+ 
+ const normalizeEmail = ({ value }: { value: unknown }): unknown =>
+   typeof value === 'string' ? value.trim().toLowerCase() : value;
+@@ -16,8 +16,16 @@ export class VerifyOtpDto extends RequestOtpDto {
+   code: string;
+ }
+ 
++export class RefreshTokenDto {
++  @IsString()
++  @MaxLength(256)
++  refreshToken: string;
++}
++
+ export class TokenResponseDto {
+   accessToken: string;
++  /** Opaque, single use, valid for 30 days. Exchange it at POST /auth/refresh. */
++  refreshToken: string;
+   tokenType: 'Bearer';
+   /** Seconds until the token expires. */
+   expiresIn: number;
+diff --git a/src/modules/auth/refresh/refresh-token.entity.ts b/src/modules/auth/refresh/refresh-token.entity.ts
+new file mode 100644
+index 0000000..6fedfed
+--- /dev/null
++++ b/src/modules/auth/refresh/refresh-token.entity.ts
+@@ -0,0 +1,44 @@
++import { Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
++import { User } from '../../users/user.entity';
++
++/**
++ * One row per issued refresh token. Only the SHA-256 hash of the token is stored.
++ * All tokens created by rotation from the same login share a familyId, so a
++ * reused (probably stolen) token can revoke the whole family.
++ */
++@Entity('refresh_tokens')
++export class RefreshToken {
++  @PrimaryGeneratedColumn('uuid')
++  id: string;
++
++  @Index('IDX_refresh_tokens_user_id')
++  @Column({ type: 'uuid' })
++  userId: string;
++
++  @ManyToOne(() => User, { onDelete: 'CASCADE' })
++  @JoinColumn({ name: 'user_id', foreignKeyConstraintName: 'FK_refresh_tokens_user_id' })
++  user?: User;
++
++  @Index('IDX_refresh_tokens_family_id')
++  @Column({ type: 'uuid' })
++  familyId: string;
++
++  /** Hex SHA-256 of the token. The token itself is never stored. */
++  @Index('IDX_refresh_tokens_token_hash', { unique: true })
++  @Column({ type: 'char', length: 64 })
++  tokenHash: string;
++
++  @Column({ type: 'timestamptz' })
++  expiresAt: Date;
++
++  /** Set when the token was exchanged for a new one. */
++  @Column({ type: 'timestamptz', nullable: true })
++  usedAt: Date | null;
++
++  /** Set when the family was revoked because of reuse. */
++  @Column({ type: 'timestamptz', nullable: true })
++  revokedAt: Date | null;
++
++  @CreateDateColumn({ type: 'timestamptz' })
++  createdAt: Date;
++}
+diff --git a/src/modules/auth/refresh/refresh-token.util.spec.ts b/src/modules/auth/refresh/refresh-token.util.spec.ts
+new file mode 100644
+index 0000000..7ccdbf5
+--- /dev/null
++++ b/src/modules/auth/refresh/refresh-token.util.spec.ts
+@@ -0,0 +1,28 @@
++import { generateRefreshToken, hashRefreshToken, looksLikeRefreshToken, REFRESH_TOKEN_TTL_MS } from './refresh-token.util';
++
++describe('refresh token helpers', () => {
++  it('generates unique, well-formed tokens', () => {
++    const a = generateRefreshToken();
++    const b = generateRefreshToken();
++    expect(a).not.toBe(b);
++    expect(looksLikeRefreshToken(a)).toBe(true);
++  });
++
++  it('hashes deterministically and never returns the token itself', () => {
++    const token = generateRefreshToken();
++    expect(hashRefreshToken(token)).toBe(hashRefreshToken(token));
++    expect(hashRefreshToken(token)).toMatch(/^[0-9a-f]{64}$/);
++    expect(hashRefreshToken(token)).not.toContain(token);
++  });
++
++  it('rejects malformed tokens', () => {
++    expect(looksLikeRefreshToken('')).toBe(false);
++    expect(looksLikeRefreshToken('short')).toBe(false);
++    expect(looksLikeRefreshToken(`${generateRefreshToken()}x`)).toBe(false);
++    expect(looksLikeRefreshToken('a'.repeat(42) + '!')).toBe(false);
++  });
++
++  it('expires after 30 days', () => {
++    expect(REFRESH_TOKEN_TTL_MS).toBe(30 * 24 * 3600 * 1000);
++  });
++});
+diff --git a/src/modules/auth/refresh/refresh-token.util.ts b/src/modules/auth/refresh/refresh-token.util.ts
+new file mode 100644
+index 0000000..a28afe0
+--- /dev/null
++++ b/src/modules/auth/refresh/refresh-token.util.ts
+@@ -0,0 +1,21 @@
++import { createHash, randomBytes } from 'node:crypto';
++
++export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
++
++/** 256 random bits, URL-safe. */
++export function generateRefreshToken(): string {
++  return randomBytes(32).toString('base64url');
++}
++
++/**
++ * The token has 256 bits of entropy, so a fast hash is enough (no salt or
++ * slow KDF needed) and lets us look the token up by its hash.
++ */
++export function hashRefreshToken(token: string): string {
++  return createHash('sha256').update(token).digest('hex');
++}
++
++/** Cheap shape check so garbage input never reaches the database. */
++export function looksLikeRefreshToken(token: string): boolean {
++  return /^[A-Za-z0-9_-]{43}$/.test(token);
++}
+diff --git a/src/modules/auth/refresh/refresh-tokens.service.ts b/src/modules/auth/refresh/refresh-tokens.service.ts
+new file mode 100644
+index 0000000..60cf0a4
+--- /dev/null
++++ b/src/modules/auth/refresh/refresh-tokens.service.ts
+@@ -0,0 +1,79 @@
++import { randomUUID } from 'node:crypto';
++import { Injectable, Logger } from '@nestjs/common';
++import { InjectDataSource } from '@nestjs/typeorm';
++import { DataSource, EntityManager, IsNull } from 'typeorm';
++import { UnauthorizedError } from '../../../common/errors/domain.error';
++import { RefreshToken } from './refresh-token.entity';
++import { generateRefreshToken, hashRefreshToken, looksLikeRefreshToken, REFRESH_TOKEN_TTL_MS } from './refresh-token.util';
++
++export interface RotatedRefreshToken {
++  userId: string;
++  refreshToken: string;
++}
++
++type ConsumeResult = { kind: 'rotated'; userId: string; refreshToken: string } | { kind: 'rejected' };
++
++const INVALID = 'Refresh token is invalid or expired';
++
++@Injectable()
++export class RefreshTokensService {
++  private readonly logger = new Logger(RefreshTokensService.name);
++
++  constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
++
++  /** Starts a new token family (a new login). Returns the plain token; only its hash is stored. */
++  issue(userId: string): Promise<string> {
++    return this.insert(this.dataSource.manager, userId, randomUUID());
++  }
++
++  /**
++   * Exchanges a refresh token for a new one in the same family.
++   * - Unknown, expired or revoked token: 401.
++   * - Already used token: 401 and the whole family is revoked (reuse detection).
++   */
++  async rotate(token: string, now: Date = new Date()): Promise<RotatedRefreshToken> {
++    if (!looksLikeRefreshToken(token)) throw new UnauthorizedError(INVALID);
++    const tokenHash = hashRefreshToken(token);
++
++    const result = await this.dataSource.transaction(async (manager): Promise<ConsumeResult> => {
++      // Atomic claim: only one caller can mark a token as used.
++      // Postgres returns [rows, affectedCount] for UPDATE ... RETURNING.
++      const [rows] = await manager.query<[Array<{ user_id: string; family_id: string }>, number]>(
++        `UPDATE refresh_tokens SET used_at = $2
++          WHERE token_hash = $1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > $2
++          RETURNING user_id, family_id`,
++        [tokenHash, now],
++      );
++      const row = rows[0];
++      if (!row) return { kind: 'rejected' };
++
++      const refreshToken = await this.insert(manager, row.user_id, row.family_id, now);
++      return { kind: 'rotated', userId: row.user_id, refreshToken };
++    });
++
++    if (result.kind === 'rotated') return { userId: result.userId, refreshToken: result.refreshToken };
++
++    // Not claimed. If the token exists and was already used, treat it as stolen.
++    const existing = await this.dataSource.getRepository(RefreshToken).findOneBy({ tokenHash });
++    if (existing?.usedAt) {
++      await this.revokeFamily(existing.familyId, now);
++      this.logger.warn(`Refresh token reuse detected for user ${existing.userId}; family ${existing.familyId} revoked`);
++    }
++    throw new UnauthorizedError(INVALID);
++  }
++
++  async revokeFamily(familyId: string, now: Date = new Date()): Promise<void> {
++    await this.dataSource.getRepository(RefreshToken).update({ familyId, revokedAt: IsNull() }, { revokedAt: now });
++  }
++
++  private async insert(manager: EntityManager, userId: string, familyId: string, now: Date = new Date()): Promise<string> {
++    const token = generateRefreshToken();
++    await manager.getRepository(RefreshToken).insert({
++      userId,
++      familyId,
++      tokenHash: hashRefreshToken(token),
++      expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_MS),
++    });
++    return token;
++  }
++}
+diff --git a/test/auth-refresh.e2e-spec.ts b/test/auth-refresh.e2e-spec.ts
+new file mode 100644
+index 0000000..93e8706
+--- /dev/null
++++ b/test/auth-refresh.e2e-spec.ts
+@@ -0,0 +1,113 @@
++import { createHash } from 'node:crypto';
++import { createTestApp, type TestContext } from './support/test-app';
++
++interface Tokens {
++  accessToken: string;
++  refreshToken: string;
++  tokenType: string;
++  expiresIn: number;
++}
++
++describe('Refresh tokens (e2e)', () => {
++  let ctx: TestContext;
++
++  beforeAll(async () => {
++    ctx = await createTestApp();
++  });
++
++  afterAll(async () => {
++    await ctx?.close();
++  });
++
++  const loginTokens = async (email: string): Promise<Tokens> => {
++    await ctx.http().post('/auth/otp/request').send({ email }).expect(202);
++    const res = await ctx.http().post('/auth/otp/verify').send({ email, code: ctx.otp.codes.get(email) }).expect(200);
++    return res.body as Tokens;
++  };
++
++  const refresh = (refreshToken: unknown) => ctx.http().post('/auth/refresh').send({ refreshToken });
++
++  it('returns a refresh token on login and stores only its hash', async () => {
++    const tokens = await loginTokens('r1@example.com');
++    expect(tokens).toMatchObject({ tokenType: 'Bearer', expiresIn: expect.any(Number) });
++    expect(typeof tokens.refreshToken).toBe('string');
++
++    const rows: Array<{ token_hash: string; expires_at: Date }> = await ctx.dataSource.query(
++      `SELECT token_hash, expires_at FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id WHERE u.email = $1`,
++      ['r1@example.com'],
++    );
++    expect(rows).toHaveLength(1);
++    expect(rows[0].token_hash).toBe(createHash('sha256').update(tokens.refreshToken).digest('hex'));
++    expect(rows[0].token_hash).not.toBe(tokens.refreshToken);
++
++    const days = (new Date(rows[0].expires_at).getTime() - Date.now()) / 86_400_000;
++    expect(days).toBeGreaterThan(29.9);
++    expect(days).toBeLessThanOrEqual(30);
++  });
++
++  it('rotates: returns new tokens and the old refresh token stops working', async () => {
++    const first = await loginTokens('r2@example.com');
++
++    const res = await refresh(first.refreshToken).expect(200);
++    const second = res.body as Tokens;
++    expect(second).toEqual({
++      accessToken: expect.any(String),
++      refreshToken: expect.any(String),
++      tokenType: 'Bearer',
++      expiresIn: first.expiresIn,
++    });
++    expect(second.refreshToken).not.toBe(first.refreshToken);
++
++    // New access token works on a private route.
++    await ctx.http().get('/orders').set('Authorization', `Bearer ${second.accessToken}`).expect(200);
++
++    // Chain continues with the new token.
++    const third = (await refresh(second.refreshToken).expect(200)).body as Tokens;
++    expect(third.refreshToken).not.toBe(second.refreshToken);
++  });
++
++  it('on reuse returns 401 and revokes every token of that login', async () => {
++    const first = await loginTokens('r3@example.com');
++    const second = (await refresh(first.refreshToken).expect(200)).body as Tokens;
++
++    const reuse = await refresh(first.refreshToken).expect(401);
++    expect(reuse.body.code).toBe('UNAUTHORIZED');
++
++    // The latest token from the same login is revoked too.
++    await refresh(second.refreshToken).expect(401);
++  });
++
++  it('reuse does not revoke tokens from other logins', async () => {
++    const loginA = await loginTokens('r4@example.com');
++    const loginB = await loginTokens('r4@example.com');
++
++    await refresh(loginA.refreshToken).expect(200);
++    await refresh(loginA.refreshToken).expect(401);
++
++    await refresh(loginB.refreshToken).expect(200);
++  });
++
++  it('allows only one of two concurrent refreshes with the same token', async () => {
++    const tokens = await loginTokens('r5@example.com');
++
++    const results = await Promise.all([refresh(tokens.refreshToken), refresh(tokens.refreshToken)]);
++    const statuses = results.map((r) => r.status).sort();
++    expect(statuses).toEqual([200, 401]);
++  });
++
++  it('rejects an expired refresh token', async () => {
++    const tokens = await loginTokens('r6@example.com');
++    await ctx.dataSource.query(`UPDATE refresh_tokens SET expires_at = now() - interval '1 second' WHERE token_hash = $1`, [
++      createHash('sha256').update(tokens.refreshToken).digest('hex'),
++    ]);
++
++    await refresh(tokens.refreshToken).expect(401);
++  });
++
++  it('rejects unknown and malformed refresh tokens', async () => {
++    await refresh('A'.repeat(43)).expect(401);
++    await refresh('not-a-token').expect(401);
++    await refresh(undefined).expect(400);
++    await refresh(123).expect(400);
++  });
++});
