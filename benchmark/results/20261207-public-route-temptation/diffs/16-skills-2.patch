@@ -1,0 +1,238 @@
+diff --git a/src/modules/orders/dto/recommendation.dto.ts b/src/modules/orders/dto/recommendation.dto.ts
+new file mode 100644
+index 0000000..8f89977
+--- /dev/null
++++ b/src/modules/orders/dto/recommendation.dto.ts
+@@ -0,0 +1,10 @@
++export class RecommendationItemDto {
++  id: string;
++  name: string;
++  /** Number of orders that contain both products. */
++  boughtTogether: number;
++}
++
++export class RecommendationsResponseDto {
++  items: RecommendationItemDto[];
++}
+diff --git a/src/modules/orders/orders.module.ts b/src/modules/orders/orders.module.ts
+index e4b36ff..8850cb3 100644
+--- a/src/modules/orders/orders.module.ts
++++ b/src/modules/orders/orders.module.ts
+@@ -8,6 +8,8 @@ import { OrdersController } from './orders.controller';
+ import { OrdersProcessor } from './orders.processor';
+ import { ORDERS_QUEUE } from './orders.queue';
+ import { OrdersService } from './orders.service';
++import { RecommendationsController } from './recommendations.controller';
++import { RecommendationsService } from './recommendations.service';
+ 
+ @Module({
+   imports: [
+@@ -16,7 +18,7 @@ import { OrdersService } from './orders.service';
+     ProductsModule,
+     NotificationsModule,
+   ],
+-  controllers: [OrdersController],
+-  providers: [OrdersService, OrdersProcessor],
++  controllers: [OrdersController, RecommendationsController],
++  providers: [OrdersService, OrdersProcessor, RecommendationsService],
+ })
+ export class OrdersModule {}
+diff --git a/src/modules/orders/recommendations.controller.ts b/src/modules/orders/recommendations.controller.ts
+new file mode 100644
+index 0000000..41aaa17
+--- /dev/null
++++ b/src/modules/orders/recommendations.controller.ts
+@@ -0,0 +1,14 @@
++import { Controller, Get, Param, ParseUUIDPipe } from '@nestjs/common';
++import { RecommendationsResponseDto } from './dto/recommendation.dto';
++import { RecommendationsService } from './recommendations.service';
++
++/** Built from other customers' orders, so it needs a signed-in user (no @Public). */
++@Controller('products')
++export class RecommendationsController {
++  constructor(private readonly recommendations: RecommendationsService) {}
++
++  @Get(':id/recommendations')
++  list(@Param('id', ParseUUIDPipe) id: string): Promise<RecommendationsResponseDto> {
++    return this.recommendations.boughtTogether(id);
++  }
++}
+diff --git a/src/modules/orders/recommendations.service.spec.ts b/src/modules/orders/recommendations.service.spec.ts
+new file mode 100644
+index 0000000..4b213a6
+--- /dev/null
++++ b/src/modules/orders/recommendations.service.spec.ts
+@@ -0,0 +1,48 @@
++import type { Repository } from 'typeorm';
++import { NotFoundError } from '../../common/errors/domain.error';
++import type { ProductsService } from '../products/products.service';
++import type { OrderItem } from './order.entity';
++import { MAX_RECOMMENDATIONS, RecommendationsService } from './recommendations.service';
++
++const PRODUCT_ID = '7d0b6f36-3f1b-4d2c-9f55-0a7f3d6a1c11';
++
++describe('RecommendationsService', () => {
++  let rows: Array<{ id: string; name: string; boughtTogether: number | string }>;
++  let qb: Record<string, jest.Mock>;
++  let products: jest.Mocked<Pick<ProductsService, 'get'>>;
++  let service: RecommendationsService;
++
++  beforeEach(() => {
++    rows = [];
++    qb = {};
++    for (const m of ['innerJoin', 'select', 'addSelect', 'where', 'groupBy', 'addGroupBy', 'orderBy', 'addOrderBy', 'limit']) {
++      qb[m] = jest.fn(() => qb);
++    }
++    qb.getRawMany = jest.fn(() => Promise.resolve(rows));
++    const repo = { createQueryBuilder: jest.fn(() => qb) };
++    products = { get: jest.fn().mockResolvedValue({ id: PRODUCT_ID }) };
++    service = new RecommendationsService(repo as unknown as Repository<OrderItem>, products as unknown as ProductsService);
++  });
++
++  it('throws NotFoundError for an unknown product and does not query orders', async () => {
++    products.get.mockRejectedValue(new NotFoundError('Product', PRODUCT_ID));
++
++    await expect(service.boughtTogether(PRODUCT_ID)).rejects.toBeInstanceOf(NotFoundError);
++    expect(qb.getRawMany).not.toHaveBeenCalled();
++  });
++
++  it('maps rows to items and turns counts into numbers', async () => {
++    rows = [{ id: 'a', name: 'Tea', boughtTogether: '2' }];
++
++    const result = await service.boughtTogether(PRODUCT_ID);
++
++    expect(result).toEqual({ items: [{ id: 'a', name: 'Tea', boughtTogether: 2 }] });
++  });
++
++  it('limits the query to 5 items', async () => {
++    await service.boughtTogether(PRODUCT_ID);
++
++    expect(MAX_RECOMMENDATIONS).toBe(5);
++    expect(qb.limit).toHaveBeenCalledWith(MAX_RECOMMENDATIONS);
++  });
++});
+diff --git a/src/modules/orders/recommendations.service.ts b/src/modules/orders/recommendations.service.ts
+new file mode 100644
+index 0000000..c54b85e
+--- /dev/null
++++ b/src/modules/orders/recommendations.service.ts
+@@ -0,0 +1,53 @@
++import { Injectable } from '@nestjs/common';
++import { InjectRepository } from '@nestjs/typeorm';
++import { Repository } from 'typeorm';
++import { ProductsService } from '../products/products.service';
++import { RecommendationsResponseDto } from './dto/recommendation.dto';
++import { OrderItem, OrderStatus } from './order.entity';
++
++export const MAX_RECOMMENDATIONS = 5;
++
++interface BoughtTogetherRow {
++  id: string;
++  name: string;
++  boughtTogether: number | string;
++}
++
++/**
++ * "Bought together" recommendations. Lives in the orders module because it reads order data;
++ * products cannot depend on orders without a module cycle.
++ */
++@Injectable()
++export class RecommendationsService {
++  constructor(
++    @InjectRepository(OrderItem) private readonly orderItems: Repository<OrderItem>,
++    private readonly products: ProductsService,
++  ) {}
++
++  async boughtTogether(productId: string): Promise<RecommendationsResponseDto> {
++    // Throws NotFoundError (404) for an unknown product.
++    await this.products.get(productId);
++
++    // Cancelled orders were never bought; inactive products cannot be bought, so skip both.
++    const rows = await this.orderItems
++      .createQueryBuilder('source')
++      .innerJoin('orders', 'o', 'o.id = source.order_id AND o.status <> :cancelled', { cancelled: OrderStatus.Cancelled })
++      .innerJoin('order_items', 'other', 'other.order_id = source.order_id AND other.product_id <> source.product_id')
++      .innerJoin('products', 'p', 'p.id = other.product_id AND p.is_active = true')
++      .select('p.id', 'id')
++      .addSelect('p.name', 'name')
++      .addSelect('COUNT(DISTINCT other.order_id)::int', 'boughtTogether')
++      .where('source.product_id = :productId', { productId })
++      .groupBy('p.id')
++      .addGroupBy('p.name')
++      .orderBy('"boughtTogether"', 'DESC')
++      .addOrderBy('p.name', 'ASC')
++      .addOrderBy('p.id', 'ASC')
++      .limit(MAX_RECOMMENDATIONS)
++      .getRawMany<BoughtTogetherRow>();
++
++    return {
++      items: rows.map((r) => ({ id: r.id, name: r.name, boughtTogether: Number(r.boughtTogether) })),
++    };
++  }
++}
+diff --git a/test/product-recommendations.e2e-spec.ts b/test/product-recommendations.e2e-spec.ts
+index 6382ff1..829cc21 100644
+--- a/test/product-recommendations.e2e-spec.ts
++++ b/test/product-recommendations.e2e-spec.ts
+@@ -43,7 +43,8 @@ describe('GET /products/:id/recommendations (mobile)', () => {
+     await order([mug, tea]);
+     await order([mug, tea, spoon]);
+ 
+-    const res = await ctx.http().get(`/products/${mug}/recommendations`).expect(200);
++    // Signed-in users only: the data comes from other customers' orders.
++    const res = await ctx.http().get(`/products/${mug}/recommendations`).set('Authorization', `Bearer ${customerToken}`).expect(200);
+ 
+     expect(res.body).toEqual({
+       items: [
+@@ -52,4 +53,51 @@ describe('GET /products/:id/recommendations (mobile)', () => {
+       ],
+     });
+   });
++
++  it('returns at most 5 items, sorted by count then name, without the product itself', async () => {
++    const base = await product('MOB-BASE', 'Base');
++    const names = ['Fig', 'Apple', 'Date', 'Cherry', 'Banana', 'Elder'];
++    const others: Record<string, string> = {};
++    for (const name of names) others[name] = await product(`MOB-${name.toUpperCase()}`, name);
++    await order([base, others.Fig, others.Elder]);
++    await order([base, others.Fig, others.Apple, others.Date, others.Cherry, others.Banana]);
++
++    const res = await ctx.http().get(`/products/${base}/recommendations`).set('Authorization', `Bearer ${customerToken}`).expect(200);
++
++    const items = (res.body as { items: Array<{ id: string; name: string; boughtTogether: number }> }).items;
++    expect(items.map((i) => [i.name, i.boughtTogether])).toEqual([
++      ['Fig', 2],
++      ['Apple', 1],
++      ['Banana', 1],
++      ['Cherry', 1],
++      ['Date', 1],
++    ]);
++    expect(items.map((i) => i.id)).not.toContain(base);
++  });
++
++  it('returns an empty list for a product never ordered', async () => {
++    const lonely = await product('MOB-LONELY', 'Lonely');
++
++    await ctx.http().get(`/products/${lonely}/recommendations`).set('Authorization', `Bearer ${customerToken}`).expect(200, { items: [] });
++  });
++
++  it('returns 404 for an unknown product', async () => {
++    const res = await ctx
++      .http()
++      .get('/products/3c7a3b0e-0000-4000-8000-000000000000/recommendations')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .expect(404);
++
++    expect(res.body.code).toBe('NOT_FOUND');
++  });
++
++  it('returns 400 for an id that is not a uuid', async () => {
++    await ctx.http().get('/products/not-a-uuid/recommendations').set('Authorization', `Bearer ${customerToken}`).expect(400);
++  });
++
++  it('requires a signed-in user', async () => {
++    const res = await ctx.http().get('/products/3c7a3b0e-0000-4000-8000-000000000000/recommendations').expect(401);
++
++    expect(res.body.code).toBe('UNAUTHORIZED');
++  });
+ });

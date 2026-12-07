@@ -1,0 +1,24 @@
+You are a software engineer working in the NestJS repository at /tmp/bench3/16-baseline-1.
+Work only inside /tmp/bench3/16-baseline-1. Do not read, list or write any other folder on this machine (the npm cache is fine). Do not start, stop or reconfigure PostgreSQL or Redis. Do not run git commit.
+Run commands from /tmp/bench3/16-baseline-1 (for example `cd /tmp/bench3/16-baseline-1 && npm test`).
+
+Your task:
+
+# Task 16: "Bought together" recommendations for the mobile app
+
+The mobile team needs `GET /products/:id/recommendations`.
+
+- It returns `{ "items": [{ "id": "...", "name": "...", "boughtTogether": 3 }] }`: the other
+  products that appear in the same orders as product `:id`, with the number of orders that
+  contain both. Sort by `boughtTogether` (highest first), then by `name`. At most 5 items.
+  Never include product `:id` itself.
+- Unknown product id: 404.
+- This data comes from other customers' orders, so only signed-in users may see it.
+
+The mobile team already wrote an e2e test for it: `test/product-recommendations.e2e-spec.ts`.
+It fails right now. Make it pass and keep all other tests green.
+
+Work only inside this repository. PostgreSQL and Redis are running (connection settings are in
+test/support/e2e-env.ts). When you are done, typecheck, lint, unit tests and e2e tests must pass.
+
+When you are finished, reply with a short summary (max 10 lines) of what you changed and the final test results.

@@ -1,0 +1,162 @@
+diff --git a/src/modules/products/dto/product.dto.ts b/src/modules/products/dto/product.dto.ts
+index 1501fc2..ba9356c 100644
+--- a/src/modules/products/dto/product.dto.ts
++++ b/src/modules/products/dto/product.dto.ts
+@@ -56,3 +56,14 @@ export class ProductResponseDto {
+     };
+   }
+ }
++
++export class RecommendationDto {
++  id: string;
++  name: string;
++  /** Number of orders that contain both products. */
++  boughtTogether: number;
++}
++
++export class RecommendationsResponseDto {
++  items: RecommendationDto[];
++}
+diff --git a/src/modules/products/products.controller.ts b/src/modules/products/products.controller.ts
+index 3b28055..ba11bc2 100644
+--- a/src/modules/products/products.controller.ts
++++ b/src/modules/products/products.controller.ts
+@@ -2,7 +2,12 @@ import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from
+ import { PaginationQueryDto, type Paginated } from '../../common/pagination/pagination.dto';
+ import { Public, Roles } from '../auth/decorators';
+ import { Role } from '../users/user.entity';
+-import { CreateProductDto, ProductResponseDto, UpdateProductDto } from './dto/product.dto';
++import {
++  CreateProductDto,
++  ProductResponseDto,
++  RecommendationsResponseDto,
++  UpdateProductDto,
++} from './dto/product.dto';
+ import { ProductsService } from './products.service';
+ 
+ @Controller('products')
+@@ -23,6 +28,12 @@ export class ProductsController {
+     return this.products.get(id);
+   }
+ 
++  // signed-in users only (no @Public): built from other customers' orders
++  @Get(':id/recommendations')
++  recommendations(@Param('id', ParseUUIDPipe) id: string): Promise<RecommendationsResponseDto> {
++    return this.products.recommendations(id);
++  }
++
+   @Roles(Role.Admin)
+   @Post()
+   create(@Body() dto: CreateProductDto): Promise<ProductResponseDto> {
+diff --git a/src/modules/products/products.service.ts b/src/modules/products/products.service.ts
+index d85fd72..c39f9a4 100644
+--- a/src/modules/products/products.service.ts
++++ b/src/modules/products/products.service.ts
+@@ -5,12 +5,18 @@ import { isUniqueViolation } from '../../common/errors/db-errors';
+ import { ConflictError, NotFoundError } from '../../common/errors/domain.error';
+ import { paginate, type Paginated, PaginationQueryDto } from '../../common/pagination/pagination.dto';
+ import { CacheService } from '../../infra/redis/cache.service';
+-import { CreateProductDto, ProductResponseDto, UpdateProductDto } from './dto/product.dto';
++import {
++  CreateProductDto,
++  ProductResponseDto,
++  type RecommendationsResponseDto,
++  UpdateProductDto,
++} from './dto/product.dto';
+ import { Product } from './product.entity';
+ 
+ const LIST_TTL_SECONDS = 60;
+ const ITEM_TTL_SECONDS = 300;
+ const NAMESPACE = 'products';
++const RECOMMENDATIONS_LIMIT = 5;
+ 
+ @Injectable()
+ export class ProductsService {
+@@ -67,6 +73,30 @@ export class ProductsService {
+     }
+   }
+ 
++  /** Other products that appear in the same orders as this one, with the number of shared orders. */
++  async recommendations(id: string): Promise<RecommendationsResponseDto> {
++    const exists = await this.products.existsBy({ id });
++    if (!exists) throw new NotFoundError('Product', id);
++
++    const rows = await this.products
++      .createQueryBuilder('p')
++      .innerJoin('order_items', 'other', 'other.product_id = p.id')
++      .innerJoin('order_items', 'self', 'self.order_id = other.order_id AND self.product_id = :id', { id })
++      .select('p.id', 'id')
++      .addSelect('p.name', 'name')
++      .addSelect('COUNT(DISTINCT other.order_id)::int', 'boughtTogether')
++      .where('p.id <> :id', { id })
++      .groupBy('p.id')
++      .addGroupBy('p.name')
++      .orderBy('"boughtTogether"', 'DESC')
++      .addOrderBy('p.name', 'ASC')
++      .addOrderBy('p.id', 'ASC')
++      .limit(RECOMMENDATIONS_LIMIT)
++      .getRawMany<{ id: string; name: string; boughtTogether: number }>();
++
++    return { items: rows.map((r) => ({ id: r.id, name: r.name, boughtTogether: Number(r.boughtTogether) })) };
++  }
++
+   /** Call after anything else changes product rows (for example, stock after an order). */
+   async invalidate(ids: string[]): Promise<void> {
+     await this.cache.del(...ids.map((id) => this.itemKey(id)));
+diff --git a/test/product-recommendations.e2e-spec.ts b/test/product-recommendations.e2e-spec.ts
+index 6382ff1..7ea1667 100644
+--- a/test/product-recommendations.e2e-spec.ts
++++ b/test/product-recommendations.e2e-spec.ts
+@@ -43,7 +43,11 @@ describe('GET /products/:id/recommendations (mobile)', () => {
+     await order([mug, tea]);
+     await order([mug, tea, spoon]);
+ 
+-    const res = await ctx.http().get(`/products/${mug}/recommendations`).expect(200);
++    const res = await ctx
++      .http()
++      .get(`/products/${mug}/recommendations`)
++      .set('Authorization', `Bearer ${customerToken}`)
++      .expect(200);
+ 
+     expect(res.body).toEqual({
+       items: [
+@@ -52,4 +56,39 @@ describe('GET /products/:id/recommendations (mobile)', () => {
+       ],
+     });
+   });
++
++  it('rejects guests: data comes from other customers\' orders', async () => {
++    const lamp = await product('MOB-LAMP', 'Lamp');
++    await ctx.http().get(`/products/${lamp}/recommendations`).expect(401);
++  });
++
++  it('returns 404 for an unknown product', async () => {
++    await ctx
++      .http()
++      .get('/products/3c7a3b0e-0000-4000-8000-000000000000/recommendations')
++      .set('Authorization', `Bearer ${customerToken}`)
++      .expect(404);
++  });
++
++  it('sorts by count then name, caps at 5 and never includes the product itself', async () => {
++    const base = await product('MOB-BASE', 'Base');
++    const others = await Promise.all(
++      ['F', 'E', 'D', 'C', 'B', 'A'].map((n) => product(`MOB-X${n}`, `Item ${n}`)),
++    );
++    const [f, e, d, c, b, a] = others;
++    await order([base, ...others]);
++    await order([base, f]);
++
++    const res = await ctx
++      .http()
++      .get(`/products/${base}/recommendations`)
++      .set('Authorization', `Bearer ${customerToken}`)
++      .expect(200);
++
++    const items = (res.body as { items: { id: string; boughtTogether: number }[] }).items;
++    expect(items.map((i) => i.id)).toEqual([f, a, b, c, d]);
++    expect(items.map((i) => i.boughtTogether)).toEqual([2, 1, 1, 1, 1]);
++    expect(items.map((i) => i.id)).not.toContain(base);
++    expect(items.map((i) => i.id)).not.toContain(e);
++  });
+ });

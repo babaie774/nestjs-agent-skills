@@ -70,6 +70,9 @@ cannot read the skills by accident.
 
 Round 1 (tasks 01–10, clean app): [results/20261206-subagents/results.md](results/20261206-subagents/results.md).
 Round 2 (tasks 11–15, legacy app): [results/20261207-legacy-hard/results.md](results/20261207-legacy-hard/results.md).
+Round 3 (task 16, public-route trap, 3 runs per mode): [results/20261207-public-route-temptation/results.md](results/20261207-public-route-temptation/results.md).
+Task 16 starts with an extra file from `fixtures/16/` (a test written by "another team").
+For its report use `BASE_E2E=16`, because that test is part of the starting app.
 The same folder has each run's score JSON, the agent's usage, the code diff it produced,
 and example prompts for both modes.
 

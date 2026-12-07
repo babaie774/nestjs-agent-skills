@@ -20,6 +20,17 @@ new-public-route checks (set `REVIEW_BASE=origin/main` to check a whole branch),
 then prints untested files. Fix every failure. Then run the e2e tests (they need Postgres
 and Redis): `npm run test:e2e`.
 
+Each run appends its results to `.review-stats/` (JSON lines; add the folder to `.gitignore`,
+or commit it if the team wants a shared history). To see which rules keep firing:
+
+```bash
+node <skills-dir>/nestjs-review-checklist/scripts/review-stats.mjs .review-stats --since 2026-12-01
+```
+
+If a check or a reviewer finds a gap that the skills did not warn about, follow
+`rule-feedback-loop`: fix the rule first, log one line in `docs/rule-changes.md`, then redo
+only the listed work.
+
 ## 2. Manual review
 
 **Correctness**

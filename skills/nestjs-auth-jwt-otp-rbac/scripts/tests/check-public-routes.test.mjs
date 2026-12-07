@@ -135,3 +135,20 @@ test('ignores test files', () => {
   writeFileSync(join(dir, 'test/app.e2e-spec.ts'), "@Public()\n@Get('x')\nfoo() {}\n");
   assert.equal(run(dir).code, 0);
 });
+
+test('--log appends one JSON line per run with the findings', async () => {
+  const { readFileSync } = await import('node:fs');
+  const dir = repo();
+  writeFileSync(
+    join(dir, 'src/products/products.controller.ts'),
+    BASE_CONTROLLER.replace('  list() {', "  list() {\n    return [];\n  }\n\n  @Public()\n  @Get('export')\n  exportAll() {"),
+  );
+  const logArgs = [script, '--log', '.review-stats/public-routes.jsonl', dir];
+  spawnSync('node', logArgs, { encoding: 'utf8' });
+  spawnSync('node', logArgs, { encoding: 'utf8' });
+  const lines = readFileSync(join(dir, '.review-stats/public-routes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].check, 'public-routes');
+  assert.equal(lines[0].errors, 1);
+  assert.match(lines[0].findings[0].where, /products\.controller\.ts:\d+/);
+});

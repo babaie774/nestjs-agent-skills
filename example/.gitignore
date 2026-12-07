@@ -3,3 +3,4 @@ dist
 coverage
 .env
 dump.rdb
+.review-stats/

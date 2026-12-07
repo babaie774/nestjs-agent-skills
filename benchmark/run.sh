@@ -60,6 +60,10 @@ for task in "${TASK_IDS[@]}"; do
       if grep -q 'start: legacy' "$task_file"; then
         (cd "$work" && git apply "$ROOT/benchmark/fixtures/legacy.patch")
       fi
+      # Some tasks start with extra files, for example a test written by another team.
+      if [ -d "$ROOT/benchmark/fixtures/$task" ]; then
+        cp -R "$ROOT/benchmark/fixtures/$task/." "$work/"
+      fi
       (cd "$work" && npm ci --silent --no-audit --no-fund >/dev/null)
       (cd "$work" && git init -q && git add -A && git -c user.name=bench -c user.email=bench@localhost commit -qm base)
 

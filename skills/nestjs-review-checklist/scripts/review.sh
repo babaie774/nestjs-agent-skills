@@ -3,6 +3,9 @@
 # Usage: bash review.sh [appDir=.]
 # Set REVIEW_BASE to the target branch in CI (default HEAD = uncommitted changes), e.g. REVIEW_BASE=origin/main.
 # Finds the other skills' scripts next to this skill folder.
+# Every run appends its results to .review-stats/ (JSON lines), so you can see which rules keep
+# firing: node <skills-dir>/nestjs-review-checklist/scripts/review-stats.mjs
+# Set REVIEW_STATS_DIR to change the folder, or REVIEW_STATS=off to turn it off.
 # Exit code 1 if any required check fails.
 
 set -uo pipefail
@@ -11,15 +14,26 @@ APP_DIR="${1:-.}"
 SKILLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$APP_DIR" || exit 2
 
+STATS_DIR="${REVIEW_STATS_DIR:-.review-stats}"
+[ "${REVIEW_STATS:-on}" = "off" ] && STATS_DIR=""
+[ -n "$STATS_DIR" ] && mkdir -p "$STATS_DIR"
+NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+
 failed=()
 run() {
   local name="$1"; shift
+  local ok=true
   printf '\n== %s ==\n' "$name"
   if "$@"; then
     printf -- '-- %s: ok\n' "$name"
   else
     printf -- '-- %s: FAILED\n' "$name"
     failed+=("$name")
+    ok=false
+  fi
+  if [ -n "$STATS_DIR" ]; then
+    printf '{"time":"%s","commit":"%s","check":"%s","ok":%s}\n' "$NOW" "$COMMIT" "$name" "$ok" >> "$STATS_DIR/review.jsonl"
   fi
 }
 
@@ -32,7 +46,8 @@ has_script test && run "unit tests" npm test --silent
 [ -d src/migrations ] && run "migrations" node "$SKILLS_DIR/typeorm-migrations/scripts/check-migration.mjs" src/migrations
 [ -d src ] && run "logging" node "$SKILLS_DIR/logging-observability/scripts/check-logging.mjs" src
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  run "public routes" node "$SKILLS_DIR/nestjs-auth-jwt-otp-rbac/scripts/check-public-routes.mjs" --base "${REVIEW_BASE:-HEAD}" .
+  run "public routes" node "$SKILLS_DIR/nestjs-auth-jwt-otp-rbac/scripts/check-public-routes.mjs" --base "${REVIEW_BASE:-HEAD}" \
+    ${STATS_DIR:+--log "$STATS_DIR/public-routes.jsonl"} .
 fi
 
 printf '\n== test coverage report (info only) ==\n'

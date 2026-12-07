@@ -12,16 +12,18 @@
 //   // public: the product catalog is open to guests
 //   @Public()
 //
-// Usage: node check-public-routes.mjs [--base <git-ref>] [--decorators Public,SkipAuth] [dir]
+// Usage: node check-public-routes.mjs [--base <git-ref>] [--decorators Public,SkipAuth] [--log <file.jsonl>] [dir]
 //   --base        compare against this ref (default: HEAD, so uncommitted changes are checked)
 //                 in CI use the target branch, for example --base origin/main
 //   --decorators  comma list of skip-auth decorator names (default: Public,SkipAuth,AllowAnonymous,IsPublic)
+//   --log         append one JSON line per run (time, commit, findings) to this file, so you can see
+//                 how often the rule fires over time (review.sh passes .review-stats/public-routes.jsonl)
 // New files that git does not track yet are checked as fully added.
 // Exit code 1 when there is at least one ERROR.
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
 const opt = (flag, fallback) => {
@@ -31,6 +33,7 @@ const opt = (flag, fallback) => {
 const positional = args.filter((a, i) => !a.startsWith('--') && !args[i - 1]?.startsWith('--'));
 const cwd = resolve(positional[0] ?? '.');
 const base = opt('--base', 'HEAD');
+const logFile = opt('--log');
 const decorators = opt('--decorators', 'Public,SkipAuth,AllowAnonymous,IsPublic').split(',').map((d) => d.trim()).filter(Boolean);
 
 const git = (gitArgs) => execFileSync('git', gitArgs, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -113,4 +116,19 @@ for (const f of findings) {
 }
 const errors = findings.filter((f) => f.level === 'ERROR').length;
 console.log(`\nChecked changes since ${base}: ${errors} error(s), ${findings.length - errors} warning(s).`);
+
+if (logFile) {
+  let commit = '';
+  let branch = '';
+  try {
+    commit = git(['rev-parse', '--short', 'HEAD']).trim();
+    branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+  } catch {
+    // a repo with no commits yet
+  }
+  const entry = { time: new Date().toISOString(), check: 'public-routes', base, branch, commit, errors, warnings: findings.length - errors, findings };
+  const target = resolve(cwd, logFile);
+  mkdirSync(dirname(target), { recursive: true });
+  appendFileSync(target, `${JSON.stringify(entry)}\n`);
+}
 process.exit(errors > 0 ? 1 : 0);
