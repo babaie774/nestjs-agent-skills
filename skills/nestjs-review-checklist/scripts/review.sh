@@ -44,6 +44,7 @@ has_script lint && run "lint" npm run -s lint
 has_script test && run "unit tests" npm test --silent
 [ -d src/modules ] && run "module boundaries" node "$SKILLS_DIR/nestjs-module-scaffolding/scripts/check-boundaries.mjs" src/modules
 [ -d src/migrations ] && run "migrations" node "$SKILLS_DIR/typeorm-migrations/scripts/check-migration.mjs" src/migrations
+[ -d prisma/migrations ] && run "prisma migrations" node "$SKILLS_DIR/prisma-migrations/scripts/check-prisma-migration.mjs" prisma/migrations
 [ -d src ] && run "logging" node "$SKILLS_DIR/logging-observability/scripts/check-logging.mjs" src
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   run "public routes" node "$SKILLS_DIR/nestjs-auth-jwt-otp-rbac/scripts/check-public-routes.mjs" --base "${REVIEW_BASE:-HEAD}" \

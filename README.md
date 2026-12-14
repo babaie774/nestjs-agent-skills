@@ -1,6 +1,6 @@
 # nestjs-agent-skills
 
-**11 skills that help coding agents (Claude Code, Codex) write production-grade NestJS code:**
+**12 skills that help coding agents (Claude Code, Codex) write production-grade NestJS code:**
 clean module boundaries, safe TypeORM migrations, JWT + OTP + RBAC, idempotent BullMQ jobs,
 authenticated WebSockets, Redis caching that invalidates correctly, one error format,
 real tests, structured logs and tracing.
@@ -19,6 +19,7 @@ reviewer would give, plus small scripts that check the result.
 |---|---|---|
 | [nestjs-module-scaffolding](skills/nestjs-module-scaffolding/SKILL.md) | Adding a feature module | `new-module.mjs`, `check-boundaries.mjs` |
 | [typeorm-migrations](skills/typeorm-migrations/SKILL.md) | Changing entities or the schema | `check-migration.mjs` |
+| [prisma-migrations](skills/prisma-migrations/SKILL.md) | Changing `schema.prisma` (apps on Prisma) | `check-prisma-migration.mjs` |
 | [nestjs-auth-jwt-otp-rbac](skills/nestjs-auth-jwt-otp-rbac/SKILL.md) | Login, tokens, roles, route protection | `check-public-routes.mjs` |
 | [bullmq-jobs](skills/bullmq-jobs/SKILL.md) | Background jobs, retries, schedules | |
 | [nestjs-websocket-gateways](skills/nestjs-websocket-gateways/SKILL.md) | Real-time features, chat, notifications | |
@@ -96,6 +97,14 @@ ERROR src/migrations/1796600000000-Cleanup.ts:5: DROP COLUMN loses data and brea
 WARN src/migrations/1796600000000-Cleanup.ts:6: CREATE INDEX on an existing table blocks writes. Use CREATE INDEX CONCURRENTLY with transaction = false.
 
 Checked 1 file(s): 1 error(s), 1 warning(s).
+```
+
+On a Prisma app, `review.sh` runs the Prisma checker on `prisma/migrations`. A field renamed
+without `@map` turns into a drop and an add, and the data in that column is lost:
+
+```
+ERROR prisma/migrations/20261214093000_rename_name/migration.sql:1: DROP COLUMN loses data and breaks old app versions that still read it. If you renamed a field, keep the column with @map("old_name") instead. Otherwise use expand/contract.
+WARN prisma/migrations/20261214093000_rename_name/migration.sql:2: ADD COLUMN NOT NULL without DEFAULT fails on tables with rows. Add a @default(...) or make it optional first.
 ```
 
 ## Example app
@@ -220,7 +229,7 @@ Issues and pull requests are welcome, especially:
 
 - A rule that an agent keeps breaking and a skill does not cover yet
 - New benchmark tasks with hidden tests
-- Prisma or Drizzle versions of the database skill
+- A Drizzle version of the database skill (Prisma has one: `prisma-migrations`)
 
 Please keep skills short and practical: rules, a small example, anti-patterns, a checklist.
 
