@@ -6,6 +6,7 @@ description: Use when creating or changing TypeORM entities, columns, indexes or
 # TypeORM entities and safe migrations
 
 > `<skills-dir>` is the folder where these skills are installed: `.claude/skills` for Claude Code, `.agents/skills` for Codex.
+> Using Prisma instead? Use the `prisma-migrations` skill.
 
 The schema changes **only through migrations**. `synchronize` is always `false`, in every
 environment, including tests. Tests run the real migrations.

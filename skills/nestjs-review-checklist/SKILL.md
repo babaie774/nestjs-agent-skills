@@ -49,7 +49,7 @@ only the listed work.
 - [ ] Rate limit on auth and other abuse-prone endpoints
 
 **Data**
-- [ ] Migration exists, is reversible and passes the checker
+- [ ] Migration exists, is reversible (TypeORM `down()`, or a Prisma `down.sql`) and passes the checker
 - [ ] Indexes for new filters, sorts and foreign keys
 - [ ] Constraints in the database (unique, check, not null), not only in code
 
