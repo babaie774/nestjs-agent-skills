@@ -1,6 +1,6 @@
 # nestjs-agent-skills
 
-**12 skills that help coding agents (Claude Code, Codex) write production-grade NestJS code:**
+**13 skills that help coding agents (Claude Code, Codex) write production-grade NestJS code:**
 clean module boundaries, safe TypeORM migrations, JWT + OTP + RBAC, idempotent BullMQ jobs,
 authenticated WebSockets, Redis caching that invalidates correctly, one error format,
 real tests, structured logs and tracing.
@@ -23,6 +23,7 @@ reviewer would give, plus small scripts that check the result.
 | [nestjs-auth-jwt-otp-rbac](skills/nestjs-auth-jwt-otp-rbac/SKILL.md) | Login, tokens, roles, route protection | `check-public-routes.mjs` |
 | [bullmq-jobs](skills/bullmq-jobs/SKILL.md) | Background jobs, retries, schedules | |
 | [nestjs-websocket-gateways](skills/nestjs-websocket-gateways/SKILL.md) | Real-time features, chat, notifications | |
+| [nestjs-mcp-servers](skills/nestjs-mcp-servers/SKILL.md) | Exposing tools, resources or prompts to AI clients over MCP (NestJS 12) | |
 | [redis-caching](skills/redis-caching/SKILL.md) | Caching, rate limits, counters | |
 | [dto-validation-errors](skills/dto-validation-errors/SKILL.md) | DTOs, validation, error responses | |
 | [nestjs-testing](skills/nestjs-testing/SKILL.md) | Unit and e2e tests with Jest | `find-untested.mjs` |
@@ -124,6 +125,10 @@ cd example
 docker compose up -d && npm ci
 npm run typecheck && npm run lint && npm test && npm run test:e2e
 ```
+
+[`/example-mcp`](example-mcp) is a second, much smaller app: the MCP server from the
+`nestjs-mcp-servers` skill. It is separate because `@nestjs/mcp` needs NestJS 12 and the shop
+API is on NestJS 11.
 
 ## Benchmark
 
