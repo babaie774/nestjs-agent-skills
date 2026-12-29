@@ -238,19 +238,9 @@ Issues and pull requests are welcome, especially:
 
 Please keep skills short and practical: rules, a small example, anti-patterns, a checklist.
 
-## Hire me
+## About me
 
-I'm **Alireza Babaei**, an AI-native full-stack engineer and engineering lead with 8+ years
-of experience (TypeScript, NestJS, Next.js, PostgreSQL, Redis). I lead the architecture of a
-B2B marketplace with real-time chat, background queues and Redis caching, and I use coding
-agents for planning, implementation, tests and review, while I own the architecture and
-review every change. These skills come from that work.
-
-I'm open to remote full-time roles, contracts and freelance projects: NestJS backends,
-real-time systems, and AI agent infrastructure.
-
-- LinkedIn: [linkedin.com/in/ali-reza-babaei](https://www.linkedin.com/in/ali-reza-babaei)
-- GitHub: [@babaie774](https://github.com/babaie774)
+I'm Alireza Babaei, a full-stack developer with 8+ years of experience. I work as the CTO at Talazo, a B2B marketplace that I built with a multi-agent setup. This repo is a sample of how I work. I'm open to remote work worldwide: [LinkedIn](https://www.linkedin.com/in/ali-reza-babaei)
 
 ## License
 
